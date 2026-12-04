@@ -13,8 +13,6 @@ pdfplumber
 google-generativeai
 python-dotenv
 alembic
-langgraph
-langchain-core
 numpy
 scikit-learn
 python-jose[cryptography]

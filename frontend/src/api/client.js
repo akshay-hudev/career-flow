@@ -65,21 +65,8 @@ export const updateJobStatus = (jobId, status, notes = null) =>
 export const deleteSavedJob = (jobId) => api.delete(`/jobs/saved/${jobId}`)
 
 // ── Match ────────────────────────────────────────────────────────────────────
-export const scoreMatch = (resumeId, jobDescriptions) =>
-  api.post('/match/score', { resume_id: resumeId, job_descriptions: jobDescriptions })
 export const getCareerAdvice = (resumeId, jobTitle, jobDescription) =>
   api.post('/match/advice', { resume_id: resumeId, job_title: jobTitle, job_description: jobDescription })
-
-// ── Agent ────────────────────────────────────────────────────────────────────
-export const runCareerAgent = (file, jobQuery, location = 'India') => {
-  const form = new FormData()
-  form.append('file', file)
-  return api.post(
-    `/agent/run?job_query=${encodeURIComponent(jobQuery)}&location=${encodeURIComponent(location)}`,
-    form,
-    { headers: { 'Content-Type': 'multipart/form-data' } }
-  )
-}
 
 // ── Interview ────────────────────────────────────────────────────────────────
 export const generateQuestions = (resumeId, jobTitle, jobDescription, questionType, count) =>

@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from backend.config import assert_production_safe, settings
-from backend.routers import resume, jobs, match, users, agent, interview, auth
+from backend.routers import resume, jobs, match, users, interview, auth
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -37,7 +37,6 @@ app.include_router(users.router)
 app.include_router(resume.router)
 app.include_router(jobs.router)
 app.include_router(match.router)
-app.include_router(agent.router)
 app.include_router(interview.router)
 app.include_router(auth.router)
 
