@@ -32,54 +32,6 @@ def _upload_resume(client, user_id: int = None) -> int:
     return res.json()["id"]
 
 
-class TestMatchScore:
-    def test_score_returns_results(self, client, test_user):
-        resume_id = _upload_resume(client, test_user["id"])
-
-        with mock.patch("backend.services.semantic_matcher.get_model") as m:
-            mock_model = mock.MagicMock()
-            mock_model.encode.return_value = [0.1] * 384
-            m.return_value = mock_model
-
-            res = client.post("/api/v1/match/score", json={
-                "resume_id": resume_id,
-                "job_descriptions": [
-                    "Python developer with Flask experience needed.",
-                    "Java backend engineer for Spring Boot microservices.",
-                ],
-            })
-
-        assert res.status_code == 200
-        data = res.json()
-        assert "results" in data
-        assert len(data["results"]) == 2
-        for result in data["results"]:
-            assert "score" in result
-            assert "matched_skills" in result
-            assert "skill_gaps" in result
-            assert 0 <= result["score"] <= 100
-
-    def test_score_resume_not_found(self, client):
-        res = client.post("/api/v1/match/score", json={
-            "resume_id": 999999,
-            "job_descriptions": ["Python developer needed."],
-        })
-        assert res.status_code == 404
-
-    def test_score_empty_descriptions(self, client, test_user):
-        resume_id = _upload_resume(client, test_user["id"])
-
-        with mock.patch("backend.services.semantic_matcher.get_model") as m:
-            m.return_value = mock.MagicMock(encode=mock.MagicMock(return_value=[0.1] * 384))
-            res = client.post("/api/v1/match/score", json={
-                "resume_id": resume_id,
-                "job_descriptions": [],
-            })
-
-        assert res.status_code == 200
-        assert res.json()["results"] == []
-
-
 class TestCareerAdvice:
     def test_advice_returns_all_fields(self, client, test_user):
         resume_id = _upload_resume(client, test_user["id"])

@@ -1,92 +1,87 @@
 import pytest
+
 from backend.services.resume_parser import (
-    extract_skills,
-    extract_experience_years,
+    ParsedResumeData,
+    PDFTextError,
+    completeness_score,
     extract_education,
-    calculate_ats_score,
+    extract_experience_years,
+    extract_text_from_pdf,
+    parse_resume_text,
 )
-from backend.schemas.schemas import ParsedResume
+from backend.services.skills import find_skills
+
+SAMPLE = """Jane Doe
+Backend developer with 4+ years of experience building Python and FastAPI services
+on PostgreSQL, Docker and AWS, with a focus on reliability and observability.
+
+B.Tech in Computer Science, Example Institute of Technology
+Acme Technologies Pvt Ltd - Software Engineer
+"""
 
 
-class TestExtractSkills:
-    def test_extracts_known_skills(self):
-        text = "I have experience with Python, React, and PostgreSQL."
-        skills = extract_skills(text)
-        assert "Python" in skills
-        assert "React" in skills
-        assert "Postgresql" in skills or "PostgreSQL" in skills
+class TestSkills:
+    def test_extracts_known_skills_with_canonical_names(self) -> None:
+        assert {"Python", "FastAPI", "PostgreSQL", "Docker", "AWS"} <= find_skills(SAMPLE)
 
-    def test_case_insensitive(self):
-        text = "proficient in PYTHON and java"
-        skills = extract_skills(text)
-        assert "Python" in skills
-        assert "Java" in skills
+    def test_ambiguous_short_words_are_not_skills(self) -> None:
+        text = "We go to market fast; the rest of the team will react. Spring 2024 cohort."
+        assert find_skills(text) == set()
 
-    def test_no_false_positives(self):
-        text = "I enjoy hiking and cooking."
-        skills = extract_skills(text)
-        assert len(skills) == 0
-
-    def test_returns_sorted_list(self):
-        text = "Python, Java, C++, React"
-        skills = extract_skills(text)
-        assert skills == sorted(skills)
-
-
-class TestExtractExperience:
-    def test_extracts_years(self):
-        text = "5 years of experience in backend development."
-        assert extract_experience_years(text) == 5.0
-
-    def test_extracts_with_plus(self):
-        text = "3+ years experience with cloud platforms"
-        assert extract_experience_years(text) == 3.0
-
-    def test_returns_none_when_missing(self):
-        text = "No experience mentioned here."
-        assert extract_experience_years(text) is None
-
-    def test_alternative_phrasing(self):
-        text = "experience of 7 years in machine learning"
-        assert extract_experience_years(text) == 7.0
-
-
-class TestExtractEducation:
-    def test_finds_degree(self):
-        text = "B.E. in Computer Science and Engineering from RVITM"
-        edu = extract_education(text)
-        assert len(edu) > 0
-        assert any("B.E." in e or "Computer Science" in e for e in edu)
-
-    def test_empty_text(self):
-        edu = extract_education("")
-        assert edu == []
-
-
-class TestATSScore:
-    def test_full_resume_scores_high(self):
-        parsed = ParsedResume(
-            skills=["Python", "React", "Docker", "PostgreSQL", "FastAPI", "Git", "AWS", "Redis", "Java", "Flask"],
-            experience_years=3.0,
-            education=["B.E. in Computer Science, RVITM 2023-2027"],
-            companies=["Infosys", "Capabl AI"],
-            summary="Experienced backend engineer with 3 years of Python development.",
+    def test_symbol_skills(self) -> None:
+        assert {"C", "C++", "C#", "Node.js", "CI/CD", "HTML", "CSS"} <= find_skills(
+            "C/C++, C#, node.js, CI/CD, HTML/CSS"
         )
-        score = calculate_ats_score(parsed, "3 years experience python backend")
-        assert score >= 70
 
-    def test_empty_resume_scores_low(self):
-        parsed = ParsedResume()
-        score = calculate_ats_score(parsed, "")
-        assert score < 20
+    def test_java_is_not_javascript(self) -> None:
+        assert find_skills("JavaScript only") == {"JavaScript"}
 
-    def test_score_capped_at_100(self):
-        parsed = ParsedResume(
-            skills=["Python"] * 20,
-            experience_years=10.0,
-            education=["PhD Computer Science"],
-            companies=["Google", "Meta", "Apple"],
-            summary="Senior engineer with extensive experience.",
+
+class TestExperience:
+    @pytest.mark.parametrize(
+        ("text", "years"),
+        [
+            ("5 years of experience", 5.0),
+            ("3+ years experience in Python", 3.0),
+            ("Experience of 7 years", 7.0),
+            ("Fresh graduate", None),
+        ],
+    )
+    def test_years(self, text: str, years: float | None) -> None:
+        assert extract_experience_years(text) == years
+
+
+class TestEducation:
+    def test_finds_degree_lines_in_order(self) -> None:
+        edu = extract_education(SAMPLE)
+        assert edu[0].startswith("B.Tech in Computer Science")
+
+    def test_empty_text(self) -> None:
+        assert extract_education("") == []
+
+
+class TestCompleteness:
+    def test_complete_resume_scores_high(self) -> None:
+        parsed, score = parse_resume_text(SAMPLE)
+        assert parsed.experience_years == 4.0
+        assert parsed.summary is not None
+        assert score >= 60
+
+    def test_empty_resume_scores_zero(self) -> None:
+        assert completeness_score(ParsedResumeData(), "") == 0.0
+
+    def test_capped_at_100(self) -> None:
+        parsed = ParsedResumeData(
+            skills=[f"s{i}" for i in range(50)],
+            experience_years=10,
+            education=["B.Tech"],
+            companies=["A", "B", "C", "D", "E", "F"],
+            summary="x",
         )
-        score = calculate_ats_score(parsed, "engineer experience")
-        assert score <= 100
+        assert completeness_score(parsed, "") == 100.0
+
+
+class TestPdfExtraction:
+    def test_non_pdf_bytes_raise_pdf_text_error(self) -> None:
+        with pytest.raises(PDFTextError):
+            extract_text_from_pdf(b"not a pdf at all")

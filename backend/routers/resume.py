@@ -6,8 +6,8 @@ from backend.database import get_db
 from backend.dependencies import get_current_user
 from backend.models.models import Resume, User
 from backend.schemas.schemas import ResumeOut
-from backend.services.resume_parser import parse_resume
-from backend.services.semantic_matcher import get_embedding
+from backend.services.resume_parser import PDFTextError, parse_resume
+from dataclasses import asdict
 from backend.services.llm_service import generate_resume_summary
 
 router = APIRouter(prefix="/api/v1/resume", tags=["Resume"])
@@ -42,14 +42,9 @@ async def upload_resume(
         raise HTTPException(status_code=400, detail="File too large. Max 5MB.")
 
     try:
-        raw_text, parsed_data, ats_score = parse_resume(file_bytes, file.filename)
-    except Exception:
-        raise HTTPException(status_code=422, detail="Uploaded file is not a readable PDF.")
-
-    if not raw_text.strip():
-        raise HTTPException(status_code=422, detail="Could not extract text from PDF.")
-
-    embedding = get_embedding(raw_text[:3000])
+        raw_text, parsed_data, ats_score = parse_resume(file_bytes)
+    except PDFTextError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     if not parsed_data.summary:
         parsed_data.summary = await generate_resume_summary(raw_text)
@@ -58,8 +53,7 @@ async def upload_resume(
         user_id=user_id,
         filename=file.filename,
         raw_text=raw_text,
-        parsed_data=parsed_data.model_dump(),
-        embedding_json=embedding,
+        parsed_data=asdict(parsed_data),
         ats_score=ats_score,
     )
     db.add(resume)

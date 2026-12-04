@@ -38,8 +38,13 @@ async def search(
         resume = db.query(Resume).filter(Resume.id == resume_id).first()
         if not resume or resume.user_id != current_user.id:
             raise HTTPException(status_code=404, detail="Resume not found.")
-        if resume.embedding_json:
-            jobs = rank_jobs(resume.raw_text, resume.embedding_json, jobs)
+        ranked = rank_jobs(
+            resume.raw_text,
+            jobs,
+            lambda job: f"{job.get('title') or ''}
+{job.get('description') or ''}",
+        )
+        jobs = [{**job, "match_score": match.score} for job, match in ranked]
 
     job_results = [JobResult(**j) for j in jobs]
     return JobSearchResponse(

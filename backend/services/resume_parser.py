@@ -1,133 +1,149 @@
+"""PDF resume parsing: text extraction plus keyword heuristics.
+
+pdfplumber extracts the text layer; scanned (image-only) PDFs therefore yield
+no text and are rejected by the caller. Structure is inferred with simple
+keyword rules, which is fast and explainable but misses unusual layouts.
+"""
+
+from __future__ import annotations
+
 import io
 import re
+from dataclasses import dataclass, field
+
 import pdfplumber
-from typing import Optional
-from backend.schemas.schemas import ParsedResume
+
+from backend.services.skills import find_skills, sorted_skills
+
+# A resume longer than this is almost certainly not a resume; it also bounds
+# the CPU time one upload can consume.
+MAX_PAGES = 10
+
+EDUCATION_KEYWORDS = (
+    "b.e", "b.tech", "m.tech", "bsc", "msc", "mba", "phd", "bachelor", "master",
+    "engineering", "computer science", "information technology", "university",
+    "college", "institute",
+)  # fmt: skip
+
+COMPANY_KEYWORDS = (
+    "technologies", "tech", "systems", "solutions", "software", "consulting",
+    "services", "labs", "studio", "digital", "innovations", "ventures", "pvt",
+    "ltd", "inc", "corp",
+)  # fmt: skip
+
+EXPERIENCE_PATTERNS = (
+    re.compile(r"(\d{1,2})\+?\s*years?\s*(?:of\s*)?experience", re.IGNORECASE),
+    re.compile(r"experience\s*(?:of\s*)?(\d{1,2})\+?\s*years?", re.IGNORECASE),
+)
 
 
-# Common tech skills to extract (expand as needed)
-TECH_SKILLS = {
-    "python", "java", "javascript", "typescript", "react", "node.js", "nodejs",
-    "flask", "fastapi", "django", "spring", "spring boot", "sql", "postgresql",
-    "mysql", "mongodb", "redis", "docker", "kubernetes", "git", "github",
-    "aws", "gcp", "azure", "tensorflow", "pytorch", "scikit-learn", "pandas",
-    "numpy", "opencv", "langchain", "langgraph", "rest", "graphql", "html",
-    "css", "tailwind", "c++", "c", "go", "rust", "linux", "bash",
-    "machine learning", "deep learning", "nlp", "computer vision",
-}
-
-EDUCATION_KEYWORDS = ["b.e", "b.tech", "m.tech", "bsc", "msc", "mba", "phd",
-                      "bachelor", "master", "engineering", "computer science",
-                      "information technology", "university", "college", "institute"]
-
-EXPERIENCE_PATTERNS = [
-    r'(\d+)\+?\s*years?\s*(?:of\s*)?experience',
-    r'experience\s*(?:of\s*)?(\d+)\+?\s*years?',
-]
+class PDFTextError(ValueError):
+    """The file could not be read as a PDF or has no extractable text."""
 
 
-def extract_text_from_pdf(file_bytes: bytes) -> str:
-    """Extract raw text from PDF bytes using pdfplumber."""
-    text = ""
-    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        for page in pdf.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text += page_text + "\n"
-    return text.strip()
+@dataclass
+class ParsedResumeData:
+    skills: list[str] = field(default_factory=list)
+    experience_years: float | None = None
+    education: list[str] = field(default_factory=list)
+    companies: list[str] = field(default_factory=list)
+    summary: str | None = None
 
 
-def extract_skills(text: str) -> list[str]:
-    """Extract skills by matching against known tech skills list."""
-    text_lower = text.lower()
-    found = []
-    for skill in TECH_SKILLS:
-        # Use word boundary matching
-        pattern = r'\b' + re.escape(skill) + r'\b'
-        if re.search(pattern, text_lower):
-            found.append(skill.title() if len(skill) > 3 else skill.upper())
-    return sorted(set(found))
+def extract_text_from_pdf(file_bytes: bytes, max_pages: int = MAX_PAGES) -> str:
+    """Extract the text layer of the first ``max_pages`` pages."""
+    try:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            if len(pdf.pages) > max_pages:
+                raise PDFTextError(f"PDF has more than {max_pages} pages.")
+            parts = [page.extract_text() or "" for page in pdf.pages]
+    except PDFTextError:
+        raise
+    except Exception as exc:  # pdfminer raises many unrelated exception types
+        raise PDFTextError("File is not a readable PDF.") from exc
+    return "\n".join(p for p in parts if p).strip()
 
 
-def extract_experience_years(text: str) -> Optional[float]:
-    """Extract years of experience from text."""
-    text_lower = text.lower()
+def extract_experience_years(text: str) -> float | None:
     for pattern in EXPERIENCE_PATTERNS:
-        match = re.search(pattern, text_lower)
+        match = pattern.search(text)
         if match:
             return float(match.group(1))
     return None
 
 
+def _unique(items: list[str], limit: int) -> list[str]:
+    """De-duplicate while keeping first-seen order (sets would shuffle output)."""
+    seen: dict[str, None] = {}
+    for item in items:
+        seen.setdefault(item, None)
+    return list(seen)[:limit]
+
+
 def extract_education(text: str) -> list[str]:
-    """Extract education details using keyword matching."""
-    lines = text.split('\n')
-    education = []
-    for line in lines:
-        line_lower = line.lower()
-        if any(kw in line_lower for kw in EDUCATION_KEYWORDS):
-            cleaned = line.strip()
-            if len(cleaned) > 5:
-                education.append(cleaned[:200])  # cap at 200 chars
-    return list(set(education))[:5]
+    lines = (line.strip() for line in text.splitlines())
+    matches = [
+        line[:200]
+        for line in lines
+        if len(line) > 5 and any(kw in line.lower() for kw in EDUCATION_KEYWORDS)
+    ]
+    return _unique(matches, 5)
 
 
 def extract_companies(text: str) -> list[str]:
-    """Extract likely company names using pattern matching."""
-    company_keywords = [
-        "technologies", "tech", "systems", "solutions", "software",
-        "consulting", "services", "labs", "studio", "ai", "digital",
-        "innovations", "ventures", "pvt", "ltd", "inc", "corp"
-    ]
-    lines = text.split('\n')
-    companies = []
-    for line in lines:
-        line = line.strip()
-        line_lower = line.lower()
-        if any(kw in line_lower for kw in company_keywords):
-            if 3 < len(line) < 60 and not line.startswith('•'):
-                companies.append(line[:60])
-    return list(set(companies))[:8]
+    matches = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        words = set(re.findall(r"[a-z]+", line.lower()))
+        if 3 < len(line) < 60 and not line.startswith("•") and words & set(COMPANY_KEYWORDS):
+            matches.append(line)
+    return _unique(matches, 8)
 
 
-def extract_summary(text: str) -> str:
-    """Return first meaningful paragraph as summary."""
-    paragraphs = [p.strip() for p in text.split('\n\n') if len(p.strip()) > 80]
-    return paragraphs[0][:400] if paragraphs else ""
+def extract_summary(text: str) -> str | None:
+    """First paragraph long enough to be a profile/summary, if any."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if len(p.strip()) > 80]
+    return paragraphs[0][:400] if paragraphs else None
 
 
-def calculate_ats_score(parsed: ParsedResume, raw_text: str) -> float:
+def completeness_score(parsed: ParsedResumeData, raw_text: str) -> float:
+    """Heuristic 0-100 score for how complete the resume's sections look.
+
+    This is NOT an applicant-tracking-system score: it only checks that the
+    parser found skills, education, experience, employers and a summary.
+    Weights: skills 40 (3 per skill), education 20, experience 20 (10 if the
+    word appears without a year count), companies 10, summary 10.
     """
-    Simple ATS scoring rubric:
-    - Skills found:         40 pts
-    - Education mentioned:  20 pts
-    - Experience mentioned:  20 pts
-    - Companies mentioned:   10 pts
-    - Summary/objective:     10 pts
-    """
-    score = 0.0
-    score += min(40, len(parsed.skills) * 3)
+    score = float(min(40, len(parsed.skills) * 3))
     score += 20 if parsed.education else 0
-    score += 20 if parsed.experience_years else 10 if "experience" in raw_text.lower() else 0
+    if parsed.experience_years:
+        score += 20
+    elif "experience" in raw_text.lower():
+        score += 10
     score += min(10, len(parsed.companies) * 2)
     score += 10 if parsed.summary else 0
-    return round(min(score, 100), 1)
+    return round(min(score, 100.0), 1)
 
 
-def parse_resume(file_bytes: bytes, filename: str) -> tuple[str, ParsedResume, float]:
-    """
-    Full resume parsing pipeline.
-    Returns: (raw_text, parsed_data, ats_score)
-    """
-    raw_text = extract_text_from_pdf(file_bytes)
-
-    parsed = ParsedResume(
-        skills=extract_skills(raw_text),
+def parse_resume_text(raw_text: str) -> tuple[ParsedResumeData, float]:
+    parsed = ParsedResumeData(
+        skills=sorted_skills(find_skills(raw_text)),
         experience_years=extract_experience_years(raw_text),
         education=extract_education(raw_text),
         companies=extract_companies(raw_text),
         summary=extract_summary(raw_text),
     )
+    return parsed, completeness_score(parsed, raw_text)
 
-    ats_score = calculate_ats_score(parsed, raw_text)
-    return raw_text, parsed, ats_score
+
+def parse_resume(file_bytes: bytes) -> tuple[str, ParsedResumeData, float]:
+    """Full pipeline: (raw_text, parsed_data, completeness_score).
+
+    Raises PDFTextError if the PDF is unreadable or contains no text layer.
+    CPU-bound: call it from a worker thread, not the event loop.
+    """
+    raw_text = extract_text_from_pdf(file_bytes)
+    if not raw_text:
+        raise PDFTextError("No extractable text. Scanned (image-only) PDFs are not supported.")
+    parsed, score = parse_resume_text(raw_text)
+    return raw_text, parsed, score
