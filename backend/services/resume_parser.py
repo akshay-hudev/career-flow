@@ -100,10 +100,33 @@ def extract_companies(text: str) -> list[str]:
     return _unique(matches, 8)
 
 
+_SUMMARY_HEADING = re.compile(
+    r"^\s*(?:professional summary|career objective|summary|profile|objective|about me)"
+    r"\s*(?::\s*(?P<inline>\S.*))?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def extract_summary(text: str) -> str | None:
-    """First paragraph long enough to be a profile/summary, if any."""
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if len(p.strip()) > 80]
-    return paragraphs[0][:400] if paragraphs else None
+    """Text of a "Summary"/"Profile"/"Objective" section, if the resume has one."""
+    match = _SUMMARY_HEADING.search(text)
+    if not match:
+        return None
+    lines = [match.group("inline").strip()] if match.group("inline") else []
+    for raw in text[match.end() :].splitlines():
+        line = raw.strip()
+        if not line:
+            if lines:
+                break
+            continue
+        # A short upper-case or colon-terminated line starts the next section.
+        if lines and len(line) < 40 and (line.isupper() or line.endswith(":")):
+            break
+        lines.append(line)
+        if sum(len(x) for x in lines) >= 400:
+            break
+    summary = " ".join(lines)[:400].strip()
+    return summary or None
 
 
 def completeness_score(parsed: ParsedResumeData, raw_text: str) -> float:
