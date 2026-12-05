@@ -48,7 +48,7 @@ class JsonFormatter(logging.Formatter):
         if request_id:
             payload["request_id"] = request_id
         for key, value in record.__dict__.items():
-            if key not in _STANDARD_ATTRS and not key.startswith("_"):
+            if key not in _STANDARD_ATTRS and not key.startswith("_") and key != "color_message":
                 payload[key] = value
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
@@ -63,7 +63,7 @@ class ConsoleFormatter(logging.Formatter):
         extras = {
             k: v
             for k, v in record.__dict__.items()
-            if k not in _STANDARD_ATTRS and not k.startswith("_")
+            if k not in _STANDARD_ATTRS and not k.startswith("_") and k != "color_message"
         }
         request_id = request_id_var.get()
         prefix = f"[{request_id[:8]}] " if request_id else ""

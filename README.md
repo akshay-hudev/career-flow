@@ -257,7 +257,7 @@ Settings are read from the environment (and `.env`) and validated at startup.
 | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | none | Required when `JOB_PROVIDER=adzuna` in production |
 | `ADZUNA_COUNTRY` | `in` | Two-letter Adzuna country code |
 | `GEMINI_API_KEY` | none | Without it, guidance runs in degraded mode |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | `gemini-2.5-flash` is no longer offered to new API keys. In a single probe on 2026-12-05, `gemini-3.5-flash` took 20.5 s (over the 15 s timeout) and `-lite` 3.6 s |
 | `LLM_TIMEOUT_SECONDS` | `15` | Per attempt |
 | `LLM_MAX_ATTEMPTS` | `2` | Including the first try |
 | `REDIS_URL` | none | Enables the shared cache and rate-limit counters |

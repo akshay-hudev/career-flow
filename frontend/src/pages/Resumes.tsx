@@ -40,6 +40,7 @@ function Dropzone({ onFile, busy, progress }: { onFile: (f: File) => void; busy:
     <div>
       <div
         {...getRootProps({
+          role: 'button',
           'aria-label': 'Upload a PDF resume: press Enter to choose a file, or drop one here',
           'aria-describedby': 'dropzone-hint',
         })}

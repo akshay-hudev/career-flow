@@ -69,7 +69,7 @@ class Settings(BaseSettings):
 
     # LLM (Gemini). Without a key, guidance endpoints answer in degraded mode.
     GEMINI_API_KEY: SecretStr | None = None
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     LLM_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0, le=120)
     LLM_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
 
