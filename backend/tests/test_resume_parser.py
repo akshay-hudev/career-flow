@@ -6,12 +6,14 @@ from backend.services.resume_parser import (
     completeness_score,
     extract_education,
     extract_experience_years,
+    extract_summary,
     extract_text_from_pdf,
     parse_resume_text,
 )
 from backend.services.skills import find_skills
 
 SAMPLE = """Jane Doe
+SUMMARY
 Backend developer with 4+ years of experience building Python and FastAPI services
 on PostgreSQL, Docker and AWS, with a focus on reliability and observability.
 
@@ -85,3 +87,15 @@ class TestPdfExtraction:
     def test_non_pdf_bytes_raise_pdf_text_error(self) -> None:
         with pytest.raises(PDFTextError):
             extract_text_from_pdf(b"not a pdf at all")
+
+
+class TestSummary:
+    def test_reads_summary_section(self) -> None:
+        text = "Jane\nPROFILE\nBuilds APIs in Python.\nLoves tests.\nSKILLS\nPython"
+        assert extract_summary(text) == "Builds APIs in Python. Loves tests."
+
+    def test_inline_heading(self) -> None:
+        assert extract_summary("Objective: Backend role in fintech") == "Backend role in fintech"
+
+    def test_no_section(self) -> None:
+        assert extract_summary("Jane Doe\nPython developer") is None
