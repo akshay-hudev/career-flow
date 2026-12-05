@@ -28,12 +28,25 @@ chosen explicitly instead.
 from __future__ import annotations
 
 import ipaddress
+import logging
 from collections.abc import Iterable, Sequence
 from typing import Literal
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 ClientEntry = Literal["nearest-untrusted", "first"]
+
+logger = logging.getLogger(__name__)
+
+# Headers worth seeing when checking what a platform's proxy actually sends.
+_DIAGNOSTIC_HEADERS = (
+    b"x-forwarded-for",
+    b"x-real-ip",
+    b"true-client-ip",
+    b"cf-connecting-ip",
+    b"forwarded",
+    b"x-forwarded-proto",
+)
 
 LOOPBACK = ("127.0.0.1", "::1")
 
@@ -107,10 +120,13 @@ class TrustedProxyMiddleware:
         app: ASGIApp,
         trusted: Sequence[str],
         client_entry: ClientEntry = "nearest-untrusted",
+        *,
+        log_headers: bool = False,
     ) -> None:
         self.app = app
         self._networks: list[Network] = [ipaddress.ip_network(e, strict=False) for e in trusted]
         self._client_entry = client_entry
+        self._log_headers = log_headers
 
     def is_trusted(self, host: str) -> bool:
         try:
@@ -133,6 +149,20 @@ class TrustedProxyMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
             peer = scope.get("client")
+            if self._log_headers:
+                # Every header line separately, in arrival order: some proxies add
+                # a second X-Forwarded-For line instead of extending the first.
+                logger.info(
+                    "forwarding_headers",
+                    extra={
+                        "peer": peer[0] if peer else None,
+                        "headers": [
+                            f"{name.decode('latin-1')}: {value.decode('latin-1')}"
+                            for name, value in scope["headers"]
+                            if name in _DIAGNOSTIC_HEADERS
+                        ],
+                    },
+                )
             if peer and self.is_trusted(peer[0]):
                 headers = dict(scope["headers"])
                 forwarded_for = b", ".join(

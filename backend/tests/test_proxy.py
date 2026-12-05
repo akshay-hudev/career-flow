@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
@@ -137,3 +138,22 @@ def test_plain_app_target_still_loads(monkeypatch: pytest.MonkeyPatch, migrated_
         assert config.loaded
     finally:
         get_settings.cache_clear()
+
+
+async def test_forwarding_headers_can_be_logged_for_diagnosis(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        return None
+
+    middleware = TrustedProxyMiddleware(app, DEFAULT_TRUSTED_PROXIES, log_headers=True)
+    headers = [(b"x-forwarded-for", b"6.6.6.6"), (b"x-forwarded-for", REAL_CLIENT.encode())]
+    scope = {"type": "http", "client": (RENDER_PEER, 1), "headers": headers, "scheme": "http"}
+    with caplog.at_level(logging.INFO, logger="backend.proxy"):
+        await middleware(scope, None, None)  # type: ignore[arg-type]
+    record = next(r for r in caplog.records if r.getMessage() == "forwarding_headers")
+    assert record.peer == RENDER_PEER  # type: ignore[attr-defined]
+    assert record.headers == [  # type: ignore[attr-defined]
+        "x-forwarded-for: 6.6.6.6",
+        f"x-forwarded-for: {REAL_CLIENT}",
+    ]

@@ -71,6 +71,9 @@ class Settings(BaseSettings):
         default_factory=lambda: list(DEFAULT_TRUSTED_PROXIES)
     )
     FORWARDED_CLIENT_ENTRY: ClientEntry = "nearest-untrusted"
+    # Log the raw forwarding headers of every request, to check what the
+    # platform's proxy sends. Leave off in normal operation.
+    LOG_FORWARDING_HEADERS: bool = False
 
     # Cache: Redis when REDIS_URL is set, otherwise an in-process TTL cache.
     REDIS_URL: str | None = None

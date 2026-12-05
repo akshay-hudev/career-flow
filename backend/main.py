@@ -143,6 +143,7 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         TrustedProxyMiddleware,
         trusted=settings.TRUSTED_PROXIES,
         client_entry=settings.FORWARDED_CLIENT_ENTRY,
+        log_headers=settings.LOG_FORWARDING_HEADERS,
     )
 
     for router in (
