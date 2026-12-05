@@ -1,197 +1,138 @@
-def test_search_jobs_returns_results(client):
-    """Job search should return results (uses mock data without API keys)."""
-    res = client.post("/api/v1/jobs/search", json={
-        "query": "Python Backend Engineer",
-        "location": "Bengaluru",
-        "results": 5,
-    })
+from collections.abc import Callable
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from backend.schemas.jobs import JobPosting
+from backend.services.job_search import JobProviderError, JobQuery
+
+
+def test_search_without_resume_is_unranked_and_labelled_demo(
+    client: TestClient, auth: dict[str, str]
+) -> None:
+    res = client.post("/api/v1/jobs/search", json={"query": "python developer"}, headers=auth)
     assert res.status_code == 200
-    data = res.json()
-    assert "jobs" in data
-    assert "total" in data
-    assert data["query"] == "Python Backend Engineer"
-    assert isinstance(data["jobs"], list)
+    body = res.json()
+    assert body["source"] == "demo"
+    assert body["ranked"] is False
+    assert all(job["match_score"] is None for job in body["jobs"])
+    assert all(job["job_url"] is None for job in body["jobs"])  # no fake links
 
 
-def test_search_jobs_with_empty_query(client):
-    res = client.post("/api/v1/jobs/search", json={
-        "query": "",
-        "location": "India",
-        "results": 5,
-    })
-    # Empty query still hits the API/mock — expect 200
-    assert res.status_code == 200
+def test_search_with_resume_ranks_by_similarity(
+    client: TestClient, auth: dict[str, str], upload: Callable[[dict[str, str]], dict[str, Any]]
+) -> None:
+    resume = upload(auth)
+    body = client.post(
+        "/api/v1/jobs/search",
+        json={"query": "engineer", "resume_id": resume["id"], "results": 10},
+        headers=auth,
+    ).json()
+    assert body["ranked"] is True
+    scores = [job["match_score"] for job in body["jobs"]]
+    assert scores == sorted(scores, reverse=True)
+    top = body["jobs"][0]
+    assert top["title"] == "Backend Engineer (Python)"
+    assert {"Python", "FastAPI", "PostgreSQL"} <= set(top["matched_skills"])
+    java = next(job for job in body["jobs"] if job["title"] == "Java Developer")
+    assert "Java" in java["missing_skills"]
+    assert top["match_score"] > 2 * java["match_score"]
 
 
-def test_save_job(client):
-    # user_id is now taken from the JWT (auth is overridden in conftest).
-    res = client.post(
-        "/api/v1/jobs/save",
-        json={
-            "job_external_id": "test-job-001",
-            "title": "Backend Engineer",
-            "company": "Razorpay",
-            "location": "Bengaluru",
-            "description": "Python FastAPI backend role",
-            "salary_min": 1200000,
-            "salary_max": 1800000,
-            "job_url": "https://example.com/job/1",
-            "match_score": 78.5,
-        },
+def test_cache_key_includes_result_count(client: TestClient, auth: dict[str, str]) -> None:
+    first = client.post(
+        "/api/v1/jobs/search", json={"query": "python", "results": 3}, headers=auth
+    ).json()
+    again = client.post(
+        "/api/v1/jobs/search", json={"query": " Python ", "results": 3}, headers=auth
+    ).json()
+    bigger = client.post(
+        "/api/v1/jobs/search", json={"query": "python", "results": 8}, headers=auth
+    ).json()
+    assert (first["cached"], again["cached"], bigger["cached"]) == (False, True, False)
+    assert (first["total"], bigger["total"]) == (3, 8)  # the old key would have truncated to 3
+
+
+def test_provider_failure_is_503_not_fake_jobs(client: TestClient, auth: dict[str, str]) -> None:
+    class Broken:
+        name = "adzuna"
+
+        async def search(self, query: JobQuery) -> list[JobPosting]:
+            raise JobProviderError("down")
+
+    client.app.state.job_search.provider = Broken()  # type: ignore[attr-defined]
+    res = client.post("/api/v1/jobs/search", json={"query": "python"}, headers=auth)
+    assert res.status_code == 503
+    assert res.json()["error"]["code"] == "job_provider_unavailable"
+
+
+def test_search_validation(client: TestClient, auth: dict[str, str]) -> None:
+    assert client.post("/api/v1/jobs/search", json={"query": "a"}, headers=auth).status_code == 422
+    assert (
+        client.post(
+            "/api/v1/jobs/search", json={"query": "python", "results": 51}, headers=auth
+        ).status_code
+        == 422
     )
-    assert res.status_code == 200
-    data = res.json()
-    assert data["title"] == "Backend Engineer"
-    assert data["status"] == "saved"
-    assert data["match_score"] == 78.5
 
 
-def test_save_job_duplicate_rejected(client):
-    payload = {
-        "job_external_id": "duplicate-job-001",
-        "title": "Frontend Developer",
-        "company": "Swiggy",
-        "location": "Bengaluru",
-        "description": "React developer role",
-        "salary_min": None,
-        "salary_max": None,
-        "job_url": None,
-        "match_score": None,
-    }
-    r1 = client.post("/api/v1/jobs/save", json=payload)
-    r2 = client.post("/api/v1/jobs/save", json=payload)
-    assert r1.status_code == 200
-    assert r2.status_code == 409
+def test_save_duplicate_is_409_via_unique_constraint(
+    client: TestClient, auth: dict[str, str]
+) -> None:
+    payload = {"job_external_id": "demo-1", "title": "Backend Engineer", "match_score": 42.5}
+    assert client.post("/api/v1/jobs/save", json=payload, headers=auth).status_code == 201
+    dup = client.post("/api/v1/jobs/save", json=payload, headers=auth)
+    assert dup.status_code == 409
+    assert dup.json()["error"]["code"] == "already_saved"
+    assert len(client.get("/api/v1/jobs/saved", headers=auth).json()) == 1
 
 
-def test_get_saved_jobs(client):
-    res = client.get("/api/v1/jobs/saved")
-    assert res.status_code == 200
-    assert isinstance(res.json(), list)
-
-
-def test_get_saved_jobs_with_status_filter(client):
-    payload = {
-        "job_external_id": "filter-test-job",
-        "title": "Data Engineer",
-        "company": "Cred",
-        "location": "Bengaluru",
-        "description": "Spark role",
-        "salary_min": None,
-        "salary_max": None,
-        "job_url": None,
-        "match_score": None,
-    }
-    client.post("/api/v1/jobs/save", json=payload)
-    res = client.get("/api/v1/jobs/saved", params={"status": "saved"})
-    assert res.status_code == 200
-    data = res.json()
-    assert any(j["job_external_id"] == "filter-test-job" for j in data)
-
-
-def test_update_job_status(client):
-    save_res = client.post(
-        "/api/v1/jobs/save",
-        json={
-            "job_external_id": "status-test-job",
-            "title": "ML Engineer",
-            "company": "PhonePe",
-            "location": "Bengaluru",
-            "description": "Machine learning role",
-            "salary_min": None,
-            "salary_max": None,
-            "job_url": None,
-            "match_score": None,
-        },
+def test_save_rejects_bad_values(client: TestClient, auth: dict[str, str]) -> None:
+    base = {"job_external_id": "x1", "title": "T"}
+    assert (
+        client.post(
+            "/api/v1/jobs/save", json={**base, "match_score": 140}, headers=auth
+        ).status_code
+        == 422
     )
-    job_id = save_res.json()["id"]
-
-    update_res = client.patch(
-        f"/api/v1/jobs/saved/{job_id}/status",
-        json={"status": "applied", "notes": "Applied via LinkedIn"},
+    assert (
+        client.post(
+            "/api/v1/jobs/save", json={**base, "job_url": "javascript:alert(1)"}, headers=auth
+        ).status_code
+        == 422
     )
-    assert update_res.status_code == 200
-    data = update_res.json()
-    assert data["status"] == "applied"
-    assert data["notes"] == "Applied via LinkedIn"
-    assert data["applied_at"] is not None
 
 
-def test_delete_saved_job(client):
-    save_res = client.post(
-        "/api/v1/jobs/save",
-        json={
-            "job_external_id": "delete-test-job",
-            "title": "DevOps Engineer",
-            "company": "Zepto",
-            "location": "Mumbai",
-            "description": "DevOps role",
-            "salary_min": None,
-            "salary_max": None,
-            "job_url": None,
-            "match_score": None,
-        },
+def test_status_flow_and_filter(client: TestClient, auth: dict[str, str]) -> None:
+    job = client.post(
+        "/api/v1/jobs/save", json={"job_external_id": "demo-3", "title": "Frontend"}, headers=auth
+    ).json()
+    client.post(
+        "/api/v1/jobs/save", json={"job_external_id": "demo-4", "title": "Data"}, headers=auth
     )
-    job_id = save_res.json()["id"]
-
-    del_res = client.delete(f"/api/v1/jobs/saved/{job_id}")
-    assert del_res.status_code == 200
-
-    # Verify it's gone — saved list should not contain it.
-    jobs = client.get("/api/v1/jobs/saved").json()
-    assert all(j["id"] != job_id for j in jobs)
-
-
-def test_save_job_other_user_isolated(client):
-    """Saved jobs must be scoped to the caller — querying /jobs/saved must not
-    return jobs owned by other users, and attempting to mutate another user's
-    saved job must 404."""
-    # Create another user directly via the auth-bypassed test client.
-    from backend.tests.conftest import TestingSessionLocal
-    from backend.models.models import User
-
-    db = TestingSessionLocal()
-    try:
-        other = User(email="other@example.com", name="Other")
-        db.add(other)
-        db.commit()
-        db.refresh(other)
-        other_id = other.id
-    finally:
-        db.close()
-
-    # Save a job as the "other" user by hitting the test DB directly (the
-    # /jobs/save endpoint derives user_id from the JWT and we cannot impersonate).
-    from backend.models.models import SavedJob
-    from datetime import datetime, timezone
-
-    db = TestingSessionLocal()
-    try:
-        sj = SavedJob(
-            user_id=other_id,
-            job_external_id="other-user-job",
-            title="Hidden Job",
-            company="Stealth Co",
-            location="Remote",
-            description="Should not be visible",
-            saved_at=datetime.now(timezone.utc),
-        )
-        db.add(sj)
-        db.commit()
-        db.refresh(sj)
-        other_job_id = sj.id
-    finally:
-        db.close()
-
-    # The caller must NOT see this job in their saved list.
-    jobs = client.get("/api/v1/jobs/saved").json()
-    assert all(j["id"] != other_job_id for j in jobs)
-
-    # The caller must NOT be able to mutate or delete it.
-    r1 = client.patch(
-        f"/api/v1/jobs/saved/{other_job_id}/status",
-        json={"status": "applied"},
+    updated = client.patch(
+        f"/api/v1/jobs/saved/{job['id']}/status",
+        json={"status": "applied", "notes": "Referred"},
+        headers=auth,
+    ).json()
+    assert (
+        updated["status"] == "applied" and updated["applied_at"] and updated["notes"] == "Referred"
     )
-    assert r1.status_code == 404
-    r2 = client.delete(f"/api/v1/jobs/saved/{other_job_id}")
-    assert r2.status_code == 404
+    applied = client.get("/api/v1/jobs/saved", params={"status": "applied"}, headers=auth).json()
+    assert [j["id"] for j in applied] == [job["id"]]
+    assert (
+        client.get("/api/v1/jobs/saved", params={"status": "bogus"}, headers=auth).status_code
+        == 422
+    )
+    bad = client.patch(
+        f"/api/v1/jobs/saved/{job['id']}/status", json={"status": "hired"}, headers=auth
+    )
+    assert bad.status_code == 422
+
+
+def test_delete_saved_job(client: TestClient, auth: dict[str, str]) -> None:
+    job = client.post(
+        "/api/v1/jobs/save", json={"job_external_id": "demo-5", "title": "X"}, headers=auth
+    ).json()
+    assert client.delete(f"/api/v1/jobs/saved/{job['id']}", headers=auth).status_code == 204
+    assert client.delete(f"/api/v1/jobs/saved/{job['id']}", headers=auth).status_code == 404

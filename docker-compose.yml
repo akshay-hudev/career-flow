@@ -1,12 +1,13 @@
-version: '3.9'
-
+# Local development stack: PostgreSQL, Redis and the API with auto-reload.
+#   docker compose up --build
+# The frontend runs separately with `npm run dev` in ./frontend.
 services:
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
-      POSTGRES_DB: careerdb
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: careerflow
     ports:
       - "5432:5432"
     volumes:
@@ -15,7 +16,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -25,7 +26,7 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
 
   backend:
     build:
@@ -34,10 +35,13 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      DATABASE_URL: postgresql+psycopg://postgres:password@postgres:5432/careerdb
+      APP_ENV: development
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/careerflow
       REDIS_URL: redis://redis:6379/0
+      LOG_JSON: "false"
     depends_on:
       postgres:
         condition: service_healthy
@@ -45,7 +49,9 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app/backend
-    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    command: >
+      sh -c "alembic -c backend/alembic.ini upgrade head &&
+             uvicorn backend.main:create_app --factory --host 0.0.0.0 --port 8000 --reload"
 
 volumes:
   postgres_data:

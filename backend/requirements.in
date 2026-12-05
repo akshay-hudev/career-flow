@@ -1,0 +1,18 @@
+# Direct runtime dependencies. Edit this file, then regenerate the lock with:
+#   uv pip compile backend/requirements.in --universal --python-version 3.12 -o backend/requirements.txt
+fastapi
+uvicorn[standard]
+sqlalchemy>=2.0
+psycopg[binary]>=3.1
+alembic
+pydantic>=2.6
+pydantic-settings>=2.2
+email-validator
+python-multipart
+httpx
+redis>=5.0
+pdfplumber
+google-genai
+scikit-learn
+pyjwt
+bcrypt>=4.0.1

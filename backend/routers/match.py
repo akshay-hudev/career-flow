@@ -1,83 +1,46 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
+from backend import rate_limit, repository
 from backend.database import get_db
-from backend.dependencies import get_current_user
-from backend.models.models import Resume, User
-from backend.schemas.schemas import (
-    MatchRequest, MatchResponse, MatchResult,
-    CareerAdviceRequest, CareerAdviceResponse,
-)
+from backend.dependencies import get_current_user, get_llm
+from backend.models.models import User
+from backend.schemas.guidance import CareerAdviceRequest, CareerAdviceResponse
+from backend.services.guidance import career_advice
+from backend.services.llm import LLMClient
 from backend.services.semantic_matcher import compute_match
-from backend.services.llm_service import generate_career_advice
 
-router = APIRouter(prefix="/api/v1/match", tags=["Match"])
-
-
-def _get_owned_resume(db: Session, resume_id: int, user_id: int) -> Resume:
-    """Fetch a resume and verify the caller owns it. 404 on mismatch."""
-    resume = db.query(Resume).filter(Resume.id == resume_id).first()
-    if not resume or resume.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Resume not found.")
-    return resume
+router = APIRouter(prefix="/api/v1/match", tags=["Guidance"])
 
 
-@router.post("/score", response_model=MatchResponse)
-def score_matches(
-    request: MatchRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Score the caller's resume against multiple job descriptions (auth required)."""
-    resume = _get_owned_resume(db, request.resume_id, current_user.id)
-    if not resume.embedding_json:
-        raise HTTPException(status_code=422, detail="Resume has no embedding. Re-upload.")
-
-    results = []
-    for i, jd in enumerate(request.job_descriptions):
-        match = compute_match(
-            resume_text=resume.raw_text,
-            resume_embedding=resume.embedding_json,
-            job_description=jd,
-            job_index=i,
-        )
-        results.append(MatchResult(**match))
-
-    return MatchResponse(results=results)
-
-
-@router.post("/advice", response_model=CareerAdviceResponse)
+@router.post(
+    "/advice",
+    response_model=CareerAdviceResponse,
+    dependencies=[Depends(rate_limit.limit_by_user(rate_limit.LLM))],
+)
 async def get_career_advice(
     request: CareerAdviceRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-):
-    """Full AI-powered career advice for the caller's resume vs a specific job."""
-    resume = _get_owned_resume(db, request.resume_id, current_user.id)
+    llm: LLMClient = Depends(get_llm),
+) -> CareerAdviceResponse:
+    """Match score, skill gaps and AI advice for the caller's resume against one job.
 
-    if not resume.embedding_json:
-        raise HTTPException(status_code=422, detail="Resume has no embedding. Re-upload.")
-
-    match = compute_match(
-        resume_text=resume.raw_text,
-        resume_embedding=resume.embedding_json,
-        job_description=request.job_description,
+    The score and skills are always computed locally; only the suggestions and
+    cover letter come from the model. If the model fails, the response is
+    marked ``degraded`` and uses rule-based suggestions.
+    """
+    resume = await run_in_threadpool(
+        repository.get_owned_resume, db, request.resume_id, current_user.id
     )
-
-    advice = await generate_career_advice(
+    match = await run_in_threadpool(
+        compute_match, resume.raw_text, f"{request.job_title}\n{request.job_description}"
+    )
+    return await career_advice(
+        llm,
         resume_text=resume.raw_text,
         job_title=request.job_title,
         job_description=request.job_description,
-        matched_skills=match["matched_skills"],
-        skill_gaps=match["skill_gaps"],
-        ats_score=match["score"],
-    )
-
-    return CareerAdviceResponse(
-        ats_score=match["score"],
-        skill_gaps=match["skill_gaps"],
-        matched_skills=match["matched_skills"],
-        improvement_suggestions=advice.get("improvement_suggestions", []),
-        cover_letter_draft=advice.get("cover_letter_draft", ""),
-        interview_tips=advice.get("interview_tips", []),
+        match=match,
     )

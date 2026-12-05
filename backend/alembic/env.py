@@ -1,37 +1,38 @@
 import os
 import sys
 from logging.config import fileConfig
+
 from sqlalchemy import engine_from_config, pool
+
 from alembic import context
 
-# Make sure the `backend` package is importable: insert the REPO ROOT
-# (env.py is at <root>/backend/alembic/env.py, so go up two levels).
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from backend.database import Base, normalize_database_url
-from backend.models.models import User, Resume, SavedJob, JobSearch  # noqa: F401
+from backend.config import normalize_database_url
+from backend.database import Base
+from backend.models import models  # noqa: F401  (registers tables on Base.metadata)
 
 config = context.config
 
-if config.config_file_name is not None:
+# Tests call alembic programmatically and keep their own logging setup.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
 
-# Override sqlalchemy.url from environment variable if set
-db_url = os.environ.get("DATABASE_URL")
-if db_url:
-    # ConfigParser treats '%' as interpolation syntax. Escaping it preserves
-    # percent-encoded credentials from managed database connection strings.
-    config.set_main_option(
-        "sqlalchemy.url", normalize_database_url(db_url).replace("%", "%%")
-    )
+# An explicit URL set by the caller (tests) wins over the environment.
+if not config.attributes.get("url_overridden"):
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL must be set to run migrations.")
+    # ConfigParser treats '%' as interpolation syntax; escape percent-encoded
+    # credentials from managed connection strings.
+    config.set_main_option("sqlalchemy.url", normalize_database_url(db_url).replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:
-    url = config.get_main_option("sqlalchemy.url")
     context.configure(
-        url=url,
+        url=config.get_main_option("sqlalchemy.url"),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

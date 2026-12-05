@@ -1,105 +1,118 @@
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
-from sqlalchemy.orm import Session
-from typing import List
+import re
+from dataclasses import asdict
+from pathlib import PurePath
 
+from fastapi import APIRouter, Depends, File, UploadFile, status
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from backend import rate_limit, repository
+from backend.config import Settings
 from backend.database import get_db
-from backend.dependencies import get_current_user
+from backend.dependencies import get_current_user, get_llm, get_settings
+from backend.errors import PayloadTooLargeError, UnprocessableError, UnsupportedMediaTypeError
 from backend.models.models import Resume, User
-from backend.schemas.schemas import ResumeOut
-from backend.services.resume_parser import parse_resume
-from backend.services.semantic_matcher import get_embedding
-from backend.services.llm_service import generate_resume_summary
+from backend.schemas.resumes import ResumeOut, ResumeUploadOut
+from backend.services.guidance import summarize_resume
+from backend.services.llm import LLMClient
+from backend.services.resume_parser import PDFTextError, parse_resume
 
 router = APIRouter(prefix="/api/v1/resume", tags=["Resume"])
 
-
-def _get_owned_resume(db: Session, resume_id: int, user_id: int) -> Resume:
-    """Fetch a resume and verify the caller owns it. 404 (not 403) on mismatch
-    so we don't leak the existence of other users' resumes."""
-    resume = db.query(Resume).filter(Resume.id == resume_id).first()
-    if not resume or resume.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Resume not found.")
-    return resume
+_PDF_MAGIC = b"%PDF-"
+_CHUNK = 64 * 1024
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\- ()]+")
 
 
-@router.post("/upload", response_model=ResumeOut)
+async def read_limited(file: UploadFile, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` from the upload, failing as soon as it is exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(_CHUNK):
+        total += len(chunk)
+        if total > max_bytes:
+            raise PayloadTooLargeError(f"File is larger than {max_bytes // (1024 * 1024)} MB.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def safe_filename(name: str | None) -> str:
+    base = PurePath((name or "resume.pdf").replace("\\", "/")).name
+    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", base).strip() or "resume.pdf"
+    return cleaned[-255:]
+
+
+@router.post(
+    "/upload",
+    response_model=ResumeUploadOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit.limit_by_user(rate_limit.UPLOAD))],
+)
 async def upload_resume(
-    file: UploadFile = File(...),
+    file: UploadFile = File(..., description="PDF resume, max 5 MB"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-):
-    """Upload a PDF resume. Returns parsed data, ATS score, and extracted skills."""
-    user_id = current_user.id
-    if not file.filename.endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    file_bytes = await file.read()
-    if len(file_bytes) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large. Max 5MB.")
+    settings: Settings = Depends(get_settings),
+    llm: LLMClient = Depends(get_llm),
+) -> ResumeUploadOut:
+    """Upload a PDF resume: extract text, skills and a completeness score."""
+    data = await read_limited(file, settings.MAX_UPLOAD_BYTES)
+    # Trust the bytes, not the filename or the client's Content-Type.
+    if not data.startswith(_PDF_MAGIC):
+        raise UnsupportedMediaTypeError("Only PDF files are supported.")
 
     try:
-        raw_text, parsed_data, ats_score = parse_resume(file_bytes, file.filename)
-    except Exception:
-        raise HTTPException(status_code=422, detail="Uploaded file is not a readable PDF.")
+        raw_text, parsed, score = await run_in_threadpool(parse_resume, data)
+    except PDFTextError as exc:
+        raise UnprocessableError(str(exc), code="unreadable_pdf") from None
 
-    if not raw_text.strip():
-        raise HTTPException(status_code=422, detail="Could not extract text from PDF.")
-
-    embedding = get_embedding(raw_text[:3000])
-
-    if not parsed_data.summary:
-        parsed_data.summary = await generate_resume_summary(raw_text)
+    # Prefer a model-written summary; keep the resume's own summary section
+    # (if any) when the model is unavailable.
+    result = await summarize_resume(llm, raw_text)
+    degraded = result.degraded
+    if result.summary:
+        parsed.summary = result.summary
 
     resume = Resume(
-        user_id=user_id,
-        filename=file.filename,
+        user_id=current_user.id,
+        filename=safe_filename(file.filename),
         raw_text=raw_text,
-        parsed_data=parsed_data.model_dump(),
-        embedding_json=embedding,
-        ats_score=ats_score,
+        parsed_data=asdict(parsed),
+        completeness_score=score,
     )
-    db.add(resume)
-    db.commit()
-    db.refresh(resume)
-    return resume
+
+    def _save() -> Resume:
+        db.add(resume)
+        db.commit()
+        return resume
+
+    saved = await run_in_threadpool(_save)
+    out = ResumeUploadOut.model_validate(saved)
+    out.degraded = degraded
+    if degraded:
+        out.notice = "Your resume was parsed, but the AI summary is unavailable right now."
+    return out
 
 
-@router.get("/list", response_model=List[ResumeOut])
+@router.get("/list", response_model=list[ResumeOut])
 def list_my_resumes(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """List the caller's resumes (auth required; ignores any client-supplied user_id)."""
-    return (
-        db.query(Resume)
-        .filter(Resume.user_id == current_user.id)
-        .order_by(Resume.uploaded_at.desc())
-        .all()
-    )
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+) -> list[Resume]:
+    return repository.list_resumes(db, current_user.id)
 
 
 @router.get("/{resume_id}", response_model=ResumeOut)
 def get_resume(
-    resume_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Get a single resume by ID (auth required, owner-only)."""
-    return _get_owned_resume(db, resume_id, current_user.id)
+    resume_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+) -> Resume:
+    return repository.get_owned_resume(db, resume_id, current_user.id)
 
 
-@router.delete("/{resume_id}")
+@router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_resume(
-    resume_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Delete a resume (auth required, owner-only)."""
-    resume = _get_owned_resume(db, resume_id, current_user.id)
+    resume_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+) -> None:
+    """Delete a resume. Saved jobs that referenced it are kept (resume_id is cleared)."""
+    resume = repository.get_owned_resume(db, resume_id, current_user.id)
     db.delete(resume)
     db.commit()
-    return {"message": "Resume deleted successfully."}

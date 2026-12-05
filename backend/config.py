@@ -1,79 +1,182 @@
-import json
-from pydantic_settings import BaseSettings
-from functools import lru_cache
+"""Application settings, validated once at startup.
 
-# Placeholders that must NEVER be used in production. The startup check below
-# fails fast if SECRET_KEY is still one of these while DEBUG is False.
-_INSECURE_SECRET_KEYS = {
+Defaults are production-safe: APP_ENV defaults to "production", where a
+missing or weak SECRET_KEY, a wildcard CORS origin or a job provider without
+credentials stops the process before it serves traffic. Local development
+opts in to relaxed behaviour with APP_ENV=development.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from backend.proxy import DEFAULT_TRUSTED_PROXIES, validate_proxy_entries
+
+logger = logging.getLogger(__name__)
+
+Environment = Literal["development", "test", "production"]
+
+# Values that have appeared in example files; never acceptable in production.
+_KNOWN_PLACEHOLDER_SECRETS = {
     "change-this-in-production",
     "change-this-to-a-random-string-in-production",
     "secret",
-    "",
 }
+_MIN_SECRET_LENGTH = 32
+_DEV_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
+def normalize_database_url(url: str) -> str:
+    """Select the installed psycopg v3 driver for provider-style Postgres URLs.
+
+    Neon and Render inject ``postgres://`` or ``postgresql://`` URLs, which
+    SQLAlchemy would map to psycopg2 (not installed).
+    """
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix) :]
+    return url
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    APP_ENV: Environment = "production"
+
     # Database
-    DATABASE_URL: str = "postgresql+psycopg://postgres:password@localhost:5432/careerdb"
+    DATABASE_URL: str
+    DB_POOL_SIZE: int = Field(default=5, ge=1, le=50)
+    DB_MAX_OVERFLOW: int = Field(default=5, ge=0, le=50)
 
-    # Redis
-    REDIS_URL: str = ""
+    # Auth
+    SECRET_KEY: SecretStr | None = None
+    ACCESS_TOKEN_TTL_MINUTES: int = Field(default=60 * 24, ge=5, le=60 * 24 * 30)
+    BCRYPT_ROUNDS: int = Field(default=12, ge=4, le=16)
 
-    # Gemini
-    GEMINI_API_KEY: str = ""
-    # Model is configurable so a retired model can be swapped without a code change.
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    # HTTP
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    MAX_UPLOAD_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024)
+    RATE_LIMIT_ENABLED: bool = True
+    # Peers allowed to set X-Forwarded-For (IPs or CIDRs). The client IP used
+    # for per-IP rate limits is the right-most address that is not one of
+    # these, so a client cannot choose it by sending the header itself.
+    TRUSTED_PROXIES: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(DEFAULT_TRUSTED_PROXIES)
+    )
 
-    # Adzuna Job Search API (free tier)
-    ADZUNA_APP_ID: str = ""
-    ADZUNA_APP_KEY: str = ""
+    # Cache: Redis when REDIS_URL is set, otherwise an in-process TTL cache.
+    REDIS_URL: str | None = None
+    CACHE_TTL_SECONDS: int = Field(default=3600, ge=1)
 
-    # App
-    SECRET_KEY: str = "change-this-in-production"
-    DEBUG: bool = True
-    # Keep this as a string: pydantic-settings eagerly JSON-decodes list fields,
-    # which would reject the convenient comma-separated form before our parser
-    # gets a chance to handle it.
-    CORS_ORIGINS: str = "*"
+    # LLM (Gemini). Without a key, guidance endpoints answer in degraded mode.
+    GEMINI_API_KEY: SecretStr | None = None
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    LLM_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0, le=120)
+    LLM_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
 
-    class Config:
-        env_file = ".env"
+    # Jobs: "adzuna" (real listings) or "demo" (built-in sample listings,
+    # always labelled source="demo" in API responses).
+    JOB_PROVIDER: Literal["adzuna", "demo"] = "adzuna"
+    ADZUNA_APP_ID: str | None = None
+    ADZUNA_APP_KEY: SecretStr | None = None
+    ADZUNA_COUNTRY: str = Field(default="in", pattern=r"^[a-z]{2}$")
+    JOB_SEARCH_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0, le=60)
 
-    def parse_cors_origins(self) -> list[str]:
-        """Read CORS_ORIGINS from a JSON list or comma-separated string."""
-        raw = self.CORS_ORIGINS.strip()
-        if not raw:
-            return []
-        if raw.startswith("["):
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, list):
-                    return [str(origin).strip() for origin in parsed if str(origin).strip()]
-            except json.JSONDecodeError:
-                pass
-        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    # Logging
+    LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    LOG_JSON: bool = True
+
+    @field_validator("CORS_ORIGINS", "TRUSTED_PROXIES", mode="before")
+    @classmethod
+    def _parse_list(cls, value: object) -> object:
+        """Accept a JSON list or a comma-separated string."""
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                return json.loads(raw)
+            return [part.strip() for part in raw.split(",") if part.strip()]
+        return value
+
+    @field_validator("CORS_ORIGINS")
+    @classmethod
+    def _strip_trailing_slash(cls, origins: list[str]) -> list[str]:
+        return [origin.rstrip("/") for origin in origins]
+
+    @field_validator("TRUSTED_PROXIES")
+    @classmethod
+    def _check_proxies(cls, entries: list[str]) -> list[str]:
+        return validate_proxy_entries(entries)
+
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def _normalize_db_url(cls, url: str) -> str:
+        return normalize_database_url(url.strip())
+
+    @field_validator("REDIS_URL", "ADZUNA_APP_ID", mode="before")
+    @classmethod
+    def _empty_to_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("GEMINI_API_KEY", "ADZUNA_APP_KEY", "SECRET_KEY", mode="before")
+    @classmethod
+    def _empty_secret_to_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def _check_environment(self) -> Settings:
+        if self.APP_ENV == "production":
+            self._check_production()
+        else:
+            if self.SECRET_KEY is None:
+                # Random per process: tokens stop working on restart, which is
+                # acceptable locally and avoids a shared, guessable default.
+                self.SECRET_KEY = SecretStr(secrets.token_urlsafe(48))
+            if not self.CORS_ORIGINS:
+                self.CORS_ORIGINS = list(_DEV_CORS_ORIGINS)
+        return self
+
+    def _check_production(self) -> None:
+        problems: list[str] = []
+        secret = self.SECRET_KEY.get_secret_value() if self.SECRET_KEY else ""
+        if len(secret) < _MIN_SECRET_LENGTH or secret in _KNOWN_PLACEHOLDER_SECRETS:
+            problems.append(
+                f"SECRET_KEY must be set to a random value of at least {_MIN_SECRET_LENGTH} "
+                "characters (e.g. `python -c 'import secrets; print(secrets.token_urlsafe(48))'`)."
+            )
+        if not self.CORS_ORIGINS or "*" in self.CORS_ORIGINS:
+            problems.append(
+                "CORS_ORIGINS must list the exact frontend origin(s), e.g. "
+                "https://career-platform-delta.vercel.app; '*' is not allowed."
+            )
+        if self.JOB_PROVIDER == "adzuna" and not (self.ADZUNA_APP_ID and self.ADZUNA_APP_KEY):
+            problems.append(
+                "JOB_PROVIDER=adzuna requires ADZUNA_APP_ID and ADZUNA_APP_KEY. "
+                "Set JOB_PROVIDER=demo to run with labelled sample listings instead."
+            )
+        if problems:
+            raise ValueError("Invalid production configuration:\n- " + "\n- ".join(problems))
+
+    @property
+    def is_production(self) -> bool:
+        return self.APP_ENV == "production"
+
+    @property
+    def secret_key(self) -> str:
+        # Always set after validation (generated outside production).
+        assert self.SECRET_KEY is not None
+        return self.SECRET_KEY.get_secret_value()
 
 
-@lru_cache()
-def get_settings():
+@lru_cache
+def get_settings() -> Settings:
+    """Load settings from the environment (and .env) once per process."""
     return Settings()
-
-
-settings = get_settings()
-
-
-def assert_production_safe() -> None:
-    """Refuse to start in production with an insecure SECRET_KEY or wildcard CORS."""
-    if settings.DEBUG:
-        return
-    if settings.SECRET_KEY in _INSECURE_SECRET_KEYS:
-        raise RuntimeError(
-            "SECRET_KEY is unset or still the placeholder. "
-            "Set a strong SECRET_KEY in the environment before deploying."
-        )
-    origins = settings.parse_cors_origins()
-    if not origins or "*" in origins:
-        raise RuntimeError(
-            "CORS_ORIGINS must be an explicit list of frontend origins in production "
-            "(no '*'). Example: CORS_ORIGINS=https://your-app.vercel.app"
-        )
