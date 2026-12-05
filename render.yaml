@@ -21,6 +21,8 @@ services:
         generateValue: true
       - key: CORS_ORIGINS
         value: https://career-platform-delta.vercel.app
+      - key: FORWARDED_CLIENT_ENTRY # Render's edge puts the client IP first
+        value: first
       - key: JOB_PROVIDER # "demo" until ADZUNA_APP_ID/ADZUNA_APP_KEY are added
         sync: false
       - key: GEMINI_API_KEY # optional: guidance runs in degraded mode without it

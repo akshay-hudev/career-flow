@@ -1,37 +1,47 @@
 """Client IP resolution behind trusted reverse proxies.
 
-In production a request passes through Cloudflare and Render's load balancer
-before it reaches the app. Each proxy appends the address it received the
-request from to X-Forwarded-For; everything to the left of those entries was
-sent by the client and can be forged. So X-Forwarded-For is read only when the
-direct peer is a trusted proxy, and the client IP is the right-most entry that
-is not itself a trusted proxy. uvicorn's ``ProxyHeadersMiddleware`` implements
-that walk. This module supplies the trusted list and installs the middleware
-inside the app rather than on the server command line, so every start command
-gets the same behaviour and the rule is covered by tests.
+Per-IP rate limits are only as good as the client IP they key on, and
+X-Forwarded-For is partly written by the client. Two rules keep it honest:
 
-Trusting ``*`` would make uvicorn take the LEFT-most entry, which the client
-controls, and per-IP rate limits could be bypassed by sending a new
-X-Forwarded-For value with every request. Settings reject it.
+1. The header is read only when the direct peer is a trusted proxy
+   (``TRUSTED_PROXIES``). Anyone else's header is ignored and the peer
+   address is used.
+2. Which entry names the client depends on the proxy in front of the app
+   (``FORWARDED_CLIENT_ENTRY``):
+
+   - ``nearest-untrusted`` (default): proxies such as nginx and Cloudflare
+     append the address they received the request from, so everything to the
+     left may be forged. The client is the right-most entry that is not itself
+     a trusted proxy.
+   - ``first``: Render's edge puts the connecting client's address FIRST and
+     keeps whatever the client sent after it. Measured on the live service on
+     2026-12-05: a request sent with ``X-Forwarded-For: 203.0.113.7`` reached
+     the app as ``<real client>, 203.0.113.7``, so the right-most rule would
+     have picked the forged address. On Render the client is the first entry.
+
+Trusting every peer and taking the first entry (uvicorn's
+``--forwarded-allow-ips=*``) happens to match Render but is spoofable behind
+any appending proxy, so settings reject ``*`` and the platform behaviour is
+chosen explicitly instead.
 """
 
 from __future__ import annotations
 
 import ipaddress
-import logging
 from collections.abc import Iterable, Sequence
+from typing import Literal
 
 from starlette.types import ASGIApp, Receive, Scope, Send
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-logger = logging.getLogger(__name__)
+ClientEntry = Literal["nearest-untrusted", "first"]
 
 LOOPBACK = ("127.0.0.1", "::1")
 
-# Render forwards traffic to the service from its private network.
+# Render's load balancer reaches the service from its private network.
 RENDER_PRIVATE_NETWORK = ("10.0.0.0/8",)
 
-# Published at https://www.cloudflare.com/ips/ (checked 2026-12-05).
+# Published at https://www.cloudflare.com/ips/ (checked 2026-12-05). Needed when
+# Cloudflare appends its own address in front of an app it proxies directly.
 CLOUDFLARE = (
     "173.245.48.0/20",
     "103.21.244.0/22",
@@ -69,8 +79,8 @@ def validate_proxy_entries(entries: Iterable[str]) -> list[str]:
         entry = raw.strip()
         if entry == "*":
             raise ValueError(
-                "'*' would trust X-Forwarded-For from any client and let it choose its own IP; "
-                "list the proxy addresses or networks instead."
+                "'*' would honour X-Forwarded-For from any client and let it choose its own "
+                "IP; list the proxy addresses or networks instead."
             )
         try:
             ipaddress.ip_network(entry, strict=False)
@@ -80,33 +90,59 @@ def validate_proxy_entries(entries: Iterable[str]) -> list[str]:
     return cleaned
 
 
+def _host_only(entry: str) -> str:
+    """Drop a port from ``1.2.3.4:567`` or ``[2001:db8::1]:567``."""
+    if entry.startswith("[") and "]" in entry:
+        return entry[1 : entry.index("]")]
+    if entry.count(":") == 1:
+        return entry.split(":", 1)[0]
+    return entry
+
+
 class TrustedProxyMiddleware:
-    """Rewrite ``scope["client"]`` from X-Forwarded-For when the peer is trusted.
+    """Set ``scope["client"]`` (and the scheme) from proxy headers sent by trusted peers."""
 
-    Logs one warning per process if a request carrying X-Forwarded-For comes
-    from an untrusted peer: on a platform that only reaches the app through its
-    proxy, that means the trusted list is missing the proxy's range, and every
-    client would share the proxy's IP for rate limiting.
-    """
-
-    def __init__(self, app: ASGIApp, trusted: Sequence[str]) -> None:
-        self._app = ProxyHeadersMiddleware(app, trusted_hosts=list(trusted))  # type: ignore[arg-type]
+    def __init__(
+        self,
+        app: ASGIApp,
+        trusted: Sequence[str],
+        client_entry: ClientEntry = "nearest-untrusted",
+    ) -> None:
+        self.app = app
         self._networks: list[Network] = [ipaddress.ip_network(e, strict=False) for e in trusted]
-        self._warned = False
+        self._client_entry = client_entry
+
+    def is_trusted(self, host: str) -> bool:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return any(address in network for network in self._networks)
+
+    def client_from(self, forwarded_for: str) -> str | None:
+        entries = [_host_only(e.strip()) for e in forwarded_for.split(",") if e.strip()]
+        if not entries:
+            return None
+        if self._client_entry == "first":
+            return entries[0]
+        for host in reversed(entries):
+            if not self.is_trusted(host):
+                return host
+        return entries[0]  # every hop is a trusted proxy
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if not self._warned and scope["type"] == "http":
-            self._warn_if_peer_untrusted(scope)
-        await self._app(scope, receive, send)  # type: ignore[arg-type]
-
-    def _warn_if_peer_untrusted(self, scope: Scope) -> None:
-        client = scope.get("client")
-        if not client or not any(name == b"x-forwarded-for" for name, _ in scope["headers"]):
-            return
-        try:
-            peer = ipaddress.ip_address(client[0])
-        except ValueError:  # not an IP (e.g. the test client)
-            return
-        if not any(peer in network for network in self._networks):
-            self._warned = True
-            logger.warning("proxy_peer_not_trusted", extra={"peer": client[0]})
+        if scope["type"] in ("http", "websocket"):
+            peer = scope.get("client")
+            if peer and self.is_trusted(peer[0]):
+                headers = dict(scope["headers"])
+                forwarded_for = b", ".join(
+                    value for name, value in scope["headers"] if name == b"x-forwarded-for"
+                )
+                client = self.client_from(forwarded_for.decode("latin-1"))
+                if client:
+                    scope["client"] = (client, 0)
+                proto = headers.get(b"x-forwarded-proto", b"").decode("latin-1").strip()
+                if proto in ("http", "https"):
+                    is_ws = scope["type"] == "websocket"
+                    scope["scheme"] = proto.replace("http", "ws") if is_ws else proto
+        await self.app(scope, receive, send)

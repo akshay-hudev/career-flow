@@ -104,7 +104,7 @@ def _limiter(request: Request) -> RateLimiter:
 
 def client_ip(request: Request) -> str:
     # TrustedProxyMiddleware has already replaced the proxy's address with the
-    # right-most untrusted X-Forwarded-For entry (see backend/proxy.py).
+    # client address from X-Forwarded-For (see backend/proxy.py).
     return request.client.host if request.client else "unknown"
 
 

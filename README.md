@@ -164,7 +164,7 @@ renames `ats_score` to `completeness_score`.
 | Redis optional, in-process TTL cache otherwise | One less paid service on a free deployment; Redis errors fall back per call instead of failing requests | Without Redis, cache and rate limits are per process and reset on restart |
 | Sync SQLAlchemy, async only where it matters | DB queries are short; LLM and Adzuna calls are long and run on the event loop with timeouts. DB work in async endpoints runs in the threadpool | Two concurrency styles in one codebase |
 | Fixed-window rate limits | Simple, one Redis round trip | Up to 2× the limit across a window boundary |
-| X-Forwarded-For trusted only from listed proxies (`TRUSTED_PROXIES`: Render's private network, Cloudflare's published ranges) | The client IP is the right-most untrusted entry, so a client cannot pick its own IP and dodge per-IP limits. Done in the app, so every start command behaves the same and tests cover it | The Cloudflare list has to be refreshed if Cloudflare adds ranges; a missing range logs `proxy_peer_not_trusted` |
+| X-Forwarded-For read only from listed proxies (`TRUSTED_PROXIES`), with the client entry chosen per platform (`FORWARDED_CLIENT_ENTRY`) | Render's edge writes the real client address first and keeps client-sent entries after it (measured on the live service), while nginx or Cloudflare append; picking the wrong end lets a client choose its own IP and dodge per-IP limits. Done in the app, so every start command behaves the same and tests cover both orderings | Platform-specific setting; Render's ordering is observed behaviour, not a documented contract, so it is re-checked with a forged header after deploys |
 | JWT in `localStorage`, 24 h expiry, no refresh token | Simple cross-origin setup (Vercel + Render) without cookies or CSRF handling | A token stolen through XSS is valid until expiry; there is no server-side revocation |
 | Migrations run in the start script | Render's free plan has no pre-deploy hook | Unsafe with several instances starting at once (set `RUN_MIGRATIONS=false` and run them as a release step) |
 | Settings default to production | A missing variable fails closed: weak `SECRET_KEY`, wildcard CORS or missing Adzuna keys stop startup | Local development needs `APP_ENV=development` |
@@ -265,7 +265,8 @@ Settings are read from the environment (and `.env`) and validated at startup.
 | `REDIS_URL` | none | Enables the shared cache and rate-limit counters |
 | `CACHE_TTL_SECONDS` | `3600` | Job search cache |
 | `RATE_LIMIT_ENABLED` | `true` | |
-| `TRUSTED_PROXIES` | loopback, `10.0.0.0/8`, Cloudflare ranges | IPs or CIDRs allowed to set `X-Forwarded-For`; `*` is rejected (see `backend/proxy.py`) |
+| `TRUSTED_PROXIES` | loopback, `10.0.0.0/8`, Cloudflare ranges | IPs or CIDRs whose `X-Forwarded-For` is read; `*` is rejected (see `backend/proxy.py`) |
+| `FORWARDED_CLIENT_ENTRY` | `nearest-untrusted` | `first` on Render (its edge puts the client address first); `nearest-untrusted` behind proxies that append |
 | `MAX_UPLOAD_BYTES` | `5242880` | |
 | `JOB_SEARCH_TIMEOUT_SECONDS` | `10` | Adzuna HTTP timeout |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | `5`, `5` | Keep small for Neon's free tier |
@@ -292,7 +293,7 @@ ruff check . && ruff format --check . && mypy .
 cd frontend && npm run lint && npm run typecheck && npm test && npm run build
 ```
 
-What the backend suite covers (131 tests; 97% line coverage of `backend/`, measured
+What the backend suite covers (136 tests; 98% line coverage of `backend/`, measured
 locally with PostgreSQL 16 and Redis 7):
 
 - The schema comes from `alembic upgrade head`, not `create_all`. One test compares
@@ -306,9 +307,9 @@ locally with PostgreSQL 16 and Redis 7):
   invalid output, retry and timeout policy (including that a slow model call does not
   block the event loop), Adzuna normalisation and retries, cache keys and Redis
   fallback, rate limits, readiness, CORS, error shape.
-- Client IP resolution: a forged `X-Forwarded-For` entry is ignored, Cloudflare's hop
-  is skipped, an untrusted peer cannot set the header, and rotating forged values
-  does not get past the login limit.
+- Client IP resolution for both header orderings (Render's and appending proxies'):
+  forged entries are ignored, Cloudflare hops are skipped, an untrusted peer cannot
+  set the header, and rotating forged values does not get past the login limit.
 
 The frontend has 15 Vitest tests (cold-start monitor, retry rules, error mapping, job card and
 degraded advice rendering).

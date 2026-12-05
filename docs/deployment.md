@@ -16,34 +16,37 @@
   The Docker image (`backend/Dockerfile`, used by CI and `docker compose`) runs the
   same script.
 
-### Client IPs behind Render and Cloudflare
+### Client IPs behind Render
 
 Requests reach the app through Cloudflare and Render's load balancer, which connects
-from Render's private network. Each proxy appends the address it saw to
-`X-Forwarded-For`; anything to the left of those entries was sent by the client. The
-app (`backend/proxy.py`) only reads the header when the direct peer is in
-`TRUSTED_PROXIES` and takes the right-most address that is not a trusted proxy.
-Uvicorn's own proxy handling is turned off so the rule is applied once.
+from Render's private network (`10.0.0.0/8`). The app (`backend/proxy.py`) reads
+`X-Forwarded-For` only when the direct peer is in `TRUSTED_PROXIES`, and
+`FORWARDED_CLIENT_ENTRY` says which entry is the client:
 
-Do not use `--forwarded-allow-ips=*`: uvicorn then takes the left-most entry, which
-the client controls, and per-IP login and sign-up limits can be bypassed by sending a
-different `X-Forwarded-For` value with each request.
+- `first` on Render. Measured on 2026-12-05: a request sent with
+  `X-Forwarded-For: 203.0.113.7` arrived with the caller's real address first and
+  `203.0.113.7` after it. Taking the right-most untrusted entry there would let a client
+  pick its own IP.
+- `nearest-untrusted` (the default) behind proxies that append, such as nginx or
+  Cloudflare in front of the app: the right-most entry that is not a trusted proxy.
+
+Uvicorn's own proxy handling is turned off so the rule is applied once.
+`--forwarded-allow-ips=*` is not used: it trusts every peer, which is spoofable as
+soon as anything other than Render's edge can reach the app or the proxy appends.
 
 To check a deployment, send a forged header and look at the `client_ip` field of the
-`request` log line; it must be your real address, not the forged one:
+`request` log line for that request id; it must be your real address:
 
 ```
-curl -s -o /dev/null -H "X-Forwarded-For: 203.0.113.7" https://career-flow-api-eie4.onrender.com/health
+curl -s -o /dev/null -H "X-Forwarded-For: 203.0.113.7" -H "X-Request-ID: xff-check-0001"   https://career-flow-api-eie4.onrender.com/health
 ```
-
-A `proxy_peer_not_trusted` warning in the logs means the proxy connects from a
-network that is missing from `TRUSTED_PROXIES`.
 
 Environment variables (see the README's configuration table for all of them):
 
 | Variable | Value |
 |---|---|
 | `APP_ENV` | `production` |
+| `FORWARDED_CLIENT_ENTRY` | `first` |
 | `DATABASE_URL` | Neon connection string (`postgres://…?sslmode=require`) |
 | `SECRET_KEY` | 32+ random characters (`render.yaml` generates one) |
 | `CORS_ORIGINS` | `https://career-platform-delta.vercel.app` (plus any other exact origins) |
