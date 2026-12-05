@@ -1,40 +1,38 @@
 """Client IP resolution behind trusted reverse proxies.
 
 Per-IP rate limits are only as good as the client IP they key on, and
-X-Forwarded-For is partly written by the client. Two rules keep it honest:
+X-Forwarded-For is partly written by the client. Proxies append the address
+they received the request from, so the header is read only when the direct
+peer is a trusted proxy (``TRUSTED_PROXIES``), and the client is the
+right-most entry that is not itself a trusted proxy. Everything to the left of
+that entry may be forged.
 
-1. The header is read only when the direct peer is a trusted proxy
-   (``TRUSTED_PROXIES``). Anyone else's header is ignored and the peer
-   address is used.
-2. Which entry names the client depends on the proxy in front of the app
-   (``FORWARDED_CLIENT_ENTRY``):
+What Render delivers (logged on the live service on 2026-12-05 for a request
+sent with ``X-Forwarded-For: 203.0.113.7``)::
 
-   - ``nearest-untrusted`` (default): proxies such as nginx and Cloudflare
-     append the address they received the request from, so everything to the
-     left may be forged. The client is the right-most entry that is not itself
-     a trusted proxy.
-   - ``first``: Render's edge puts the connecting client's address FIRST and
-     keeps whatever the client sent after it. Measured on the live service on
-     2026-12-05: a request sent with ``X-Forwarded-For: 203.0.113.7`` reached
-     the app as ``<real client>, 203.0.113.7``, so the right-most rule would
-     have picked the forged address. On Render the client is the first entry.
+    X-Forwarded-For: 203.0.113.7,<caller>, <Cloudflare egress>, <Render 10.x>
+    peer: Render's load balancer (10.x)
 
-Trusting every peer and taking the first entry (uvicorn's
-``--forwarded-allow-ips=*``) happens to match Render but is spoofable behind
-any appending proxy, so settings reject ``*`` and the platform behaviour is
-chosen explicitly instead.
+Walking from the right past the Render and Cloudflare addresses gives
+``<caller>``. The left-most entry is whatever the client sent.
+
+Uvicorn must not rewrite the peer first. Its own proxy handling runs before
+the app and, with ``--forwarded-allow-ips=*`` (the default Render sets for
+Python services through ``FORWARDED_ALLOW_IPS``), replaces the peer with the
+LEFT-most entry, i.e. the forged one. Start uvicorn with
+``--no-proxy-headers`` (``backend/docker-entrypoint.sh``) or set
+``FORWARDED_ALLOW_IPS=127.0.0.1``; ``warn_if_server_trusts_every_proxy``
+logs a warning at startup otherwise.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import logging
-from collections.abc import Iterable, Sequence
-from typing import Literal
+import os
+from collections.abc import Iterable, Mapping, Sequence
 
 from starlette.types import ASGIApp, Receive, Scope, Send
-
-ClientEntry = Literal["nearest-untrusted", "first"]
 
 logger = logging.getLogger(__name__)
 
@@ -119,13 +117,11 @@ class TrustedProxyMiddleware:
         self,
         app: ASGIApp,
         trusted: Sequence[str],
-        client_entry: ClientEntry = "nearest-untrusted",
         *,
         log_headers: bool = False,
     ) -> None:
         self.app = app
         self._networks: list[Network] = [ipaddress.ip_network(e, strict=False) for e in trusted]
-        self._client_entry = client_entry
         self._log_headers = log_headers
 
     def is_trusted(self, host: str) -> bool:
@@ -139,8 +135,6 @@ class TrustedProxyMiddleware:
         entries = [_host_only(e.strip()) for e in forwarded_for.split(",") if e.strip()]
         if not entries:
             return None
-        if self._client_entry == "first":
-            return entries[0]
         for host in reversed(entries):
             if not self.is_trusted(host):
                 return host
@@ -176,3 +170,19 @@ class TrustedProxyMiddleware:
                     is_ws = scope["type"] == "websocket"
                     scope["scheme"] = proto.replace("http", "ws") if is_ws else proto
         await self.app(scope, receive, send)
+
+
+def warn_if_server_trusts_every_proxy(environ: Mapping[str, str] = os.environ) -> bool:
+    """Warn when uvicorn's own proxy handling would trust any peer.
+
+    Uvicorn reads ``FORWARDED_ALLOW_IPS`` unless the start command passes
+    ``--no-proxy-headers`` or ``--forwarded-allow-ips``; with ``*`` it hands the
+    app a client address taken from the forged end of X-Forwarded-For.
+    """
+    if environ.get("FORWARDED_ALLOW_IPS", "").strip() != "*":
+        return False
+    logger.warning(
+        "uvicorn_trusts_every_proxy: FORWARDED_ALLOW_IPS=* lets clients choose their IP "
+        "unless uvicorn runs with --no-proxy-headers; set FORWARDED_ALLOW_IPS=127.0.0.1"
+    )
+    return True

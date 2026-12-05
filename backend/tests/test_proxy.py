@@ -12,7 +12,11 @@ from pydantic import ValidationError
 
 from backend.config import get_settings
 from backend.main import create_app
-from backend.proxy import DEFAULT_TRUSTED_PROXIES, ClientEntry, TrustedProxyMiddleware
+from backend.proxy import (
+    DEFAULT_TRUSTED_PROXIES,
+    TrustedProxyMiddleware,
+    warn_if_server_trusts_every_proxy,
+)
 from backend.tests.conftest import make_settings
 from backend.tests.helpers import FakeLLM
 
@@ -22,18 +26,13 @@ REAL_CLIENT = "203.0.113.9"
 FORGED = "6.6.6.6"
 
 
-async def resolve(
-    peer: str,
-    forwarded_for: str | None,
-    client_entry: ClientEntry = "nearest-untrusted",
-    proto: str | None = None,
-) -> dict[str, Any]:
+async def resolve(peer: str, forwarded_for: str | None, proto: str | None = None) -> dict[str, Any]:
     seen: dict[str, Any] = {}
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         seen.update(client=scope["client"][0], scheme=scope["scheme"])
 
-    middleware = TrustedProxyMiddleware(app, DEFAULT_TRUSTED_PROXIES, client_entry)
+    middleware = TrustedProxyMiddleware(app, DEFAULT_TRUSTED_PROXIES)
     headers = [(b"x-forwarded-for", forwarded_for.encode())] if forwarded_for else []
     if proto:
         headers.append((b"x-forwarded-proto", proto.encode()))
@@ -59,49 +58,31 @@ async def test_appending_proxies_use_nearest_untrusted_entry(
     assert (await resolve(RENDER_PEER, forwarded_for))["client"] == expected
 
 
-@pytest.mark.parametrize(
-    "forwarded_for",
-    [
-        REAL_CLIENT,
-        # What Render delivered on 2026-12-05 for a request carrying a forged header.
-        f"{REAL_CLIENT}, {FORGED}",
-        f"{REAL_CLIENT}, {FORGED}, 198.51.100.2",
-    ],
-)
-async def test_render_uses_first_entry(forwarded_for: str) -> None:
-    assert (await resolve(RENDER_PEER, forwarded_for, "first"))["client"] == REAL_CLIENT
+async def test_render_chain_resolves_to_the_caller() -> None:
+    # Header logged on the live service for a request sent with a forged value.
+    chain = f"203.0.113.7,{REAL_CLIENT}, 162.158.54.55, 10.196.52.129"
+    assert (await resolve(RENDER_PEER, chain))["client"] == REAL_CLIENT
 
 
-@pytest.mark.parametrize("client_entry", ["nearest-untrusted", "first"])
-async def test_untrusted_peer_cannot_set_its_address(client_entry: ClientEntry) -> None:
-    seen = await resolve("198.51.100.7", FORGED, client_entry, proto="https")
+async def test_untrusted_peer_cannot_set_its_address() -> None:
+    seen = await resolve("198.51.100.7", FORGED, proto="https")
     assert seen == {"client": "198.51.100.7", "scheme": "http"}
 
 
 async def test_trusted_peer_without_header_and_forwarded_proto() -> None:
-    seen = await resolve(RENDER_PEER, None, "first", proto="https")
+    seen = await resolve(RENDER_PEER, None, proto="https")
     assert seen == {"client": RENDER_PEER, "scheme": "https"}
 
 
-@pytest.mark.parametrize(
-    ("client_entry", "chain"),
-    [
-        ("first", "{real}, 198.51.100.{i}"),  # Render's ordering
-        ("nearest-untrusted", "198.51.100.{i}, {real}"),  # appending proxy
-    ],
-)
-def test_forged_forwarded_for_does_not_bypass_login_rate_limit(
-    migrated_db: str, client_entry: ClientEntry, chain: str
-) -> None:
-    settings = make_settings(RATE_LIMIT_ENABLED=True, FORWARDED_CLIENT_ENTRY=client_entry)
-    app = create_app(settings, llm=FakeLLM())
+def test_forged_forwarded_for_does_not_bypass_login_rate_limit(migrated_db: str) -> None:
+    app = create_app(make_settings(RATE_LIMIT_ENABLED=True), llm=FakeLLM())
     with TestClient(app, client=(RENDER_PEER, 40000)) as client:
         codes = [
             client.post(
                 "/api/v1/auth/login",
                 json={"email": "x@example.com", "password": "wrong-password"},
                 # A fresh forged address on every attempt.
-                headers={"X-Forwarded-For": chain.format(real=REAL_CLIENT, i=i)},
+                headers={"X-Forwarded-For": f"198.51.100.{i},{REAL_CLIENT}, {CLOUDFLARE_HOP}"},
             ).status_code
             for i in range(11)
         ]
@@ -116,14 +97,9 @@ def test_trusted_proxies_rejects_wildcards_and_garbage(value: str) -> None:
 
 
 def test_proxy_settings_parse() -> None:
-    settings = make_settings(
-        TRUSTED_PROXIES=" 10.0.0.0/8 , 127.0.0.1,2606:4700::/32 ", FORWARDED_CLIENT_ENTRY="first"
-    )
+    settings = make_settings(TRUSTED_PROXIES=" 10.0.0.0/8 , 127.0.0.1,2606:4700::/32 ")
     assert settings.TRUSTED_PROXIES == ["10.0.0.0/8", "127.0.0.1", "2606:4700::/32"]
-    assert settings.FORWARDED_CLIENT_ENTRY == "first"
-    assert make_settings().FORWARDED_CLIENT_ENTRY == "nearest-untrusted"
-    with pytest.raises(ValidationError):
-        make_settings(FORWARDED_CLIENT_ENTRY="last")
+    assert "10.0.0.0/8" in make_settings().TRUSTED_PROXIES
 
 
 def test_plain_app_target_still_loads(monkeypatch: pytest.MonkeyPatch, migrated_db: str) -> None:
@@ -157,3 +133,13 @@ async def test_forwarding_headers_can_be_logged_for_diagnosis(
         "x-forwarded-for: 6.6.6.6",
         f"x-forwarded-for: {REAL_CLIENT}",
     ]
+
+
+@pytest.mark.parametrize(("value", "warned"), [("*", True), (" * ", True), ("127.0.0.1", False)])
+def test_startup_warns_when_uvicorn_trusts_every_proxy(
+    caplog: pytest.LogCaptureFixture, value: str, warned: bool
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="backend.proxy"):
+        assert warn_if_server_trusts_every_proxy({"FORWARDED_ALLOW_IPS": value}) is warned
+    assert any("uvicorn_trusts_every_proxy" in r.getMessage() for r in caplog.records) is warned
+    assert warn_if_server_trusts_every_proxy({}) is False

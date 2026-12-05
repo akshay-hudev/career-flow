@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from backend.proxy import DEFAULT_TRUSTED_PROXIES, ClientEntry, validate_proxy_entries
+from backend.proxy import DEFAULT_TRUSTED_PROXIES, validate_proxy_entries
 
 logger = logging.getLogger(__name__)
 
@@ -64,13 +64,11 @@ class Settings(BaseSettings):
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(default_factory=list)
     MAX_UPLOAD_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024)
     RATE_LIMIT_ENABLED: bool = True
-    # Peers whose X-Forwarded-For is honoured (IPs or CIDRs), and which entry
-    # names the client: "first" on Render, whose edge writes the client address
-    # first; "nearest-untrusted" behind proxies that append. See backend/proxy.py.
+    # Peers whose X-Forwarded-For is read (IPs or CIDRs). The client is the
+    # right-most entry that is not one of these. See backend/proxy.py.
     TRUSTED_PROXIES: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_TRUSTED_PROXIES)
     )
-    FORWARDED_CLIENT_ENTRY: ClientEntry = "nearest-untrusted"
     # Log the raw forwarding headers of every request, to check what the
     # platform's proxy sends. Leave off in normal operation.
     LOG_FORWARDING_HEADERS: bool = False

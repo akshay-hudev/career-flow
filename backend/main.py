@@ -24,7 +24,7 @@ from backend.observability import (
     RequestContextMiddleware,
     configure_logging,
 )
-from backend.proxy import TrustedProxyMiddleware
+from backend.proxy import TrustedProxyMiddleware, warn_if_server_trusts_every_proxy
 from backend.rate_limit import MemoryWindowStore, RateLimiter, RedisWindowStore
 from backend.routers import auth, health, interview, jobs, match, resume
 from backend.services.cache import RedisCache, build_cache
@@ -78,6 +78,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if isinstance(cache, RedisCache)
         else memory_store
     )
+    warn_if_server_trusts_every_proxy()
     app.state.cache = cache
     app.state.rate_limiter = RateLimiter(store, enabled=settings.RATE_LIMIT_ENABLED)
     app.state.llm = getattr(app.state, "llm", None) or _build_llm(settings)
@@ -142,7 +143,6 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
     app.add_middleware(
         TrustedProxyMiddleware,
         trusted=settings.TRUSTED_PROXIES,
-        client_entry=settings.FORWARDED_CLIENT_ENTRY,
         log_headers=settings.LOG_FORWARDING_HEADERS,
     )
 
