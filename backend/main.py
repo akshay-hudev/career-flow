@@ -24,6 +24,7 @@ from backend.observability import (
     RequestContextMiddleware,
     configure_logging,
 )
+from backend.proxy import TrustedProxyMiddleware
 from backend.rate_limit import MemoryWindowStore, RateLimiter, RedisWindowStore
 from backend.routers import auth, health, interview, jobs, match, resume
 from backend.services.cache import RedisCache, build_cache
@@ -122,8 +123,9 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
 
     register_error_handlers(app)
 
-    # Starlette wraps middleware in reverse order of addition: CORS is the
-    # outermost layer so even 413/500 responses carry CORS headers.
+    # Starlette wraps middleware in reverse order of addition. The proxy layer
+    # is outermost so the access log and rate limits see the resolved client
+    # IP; CORS sits just inside it so even 413/500 responses carry CORS headers.
     app.add_middleware(
         BodySizeLimitMiddleware, max_bytes=settings.MAX_UPLOAD_BYTES + _MULTIPART_OVERHEAD
     )
@@ -137,6 +139,7 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         expose_headers=["X-Request-ID", "Retry-After"],
         max_age=600,
     )
+    app.add_middleware(TrustedProxyMiddleware, trusted=settings.TRUSTED_PROXIES)
 
     for router in (
         health.router,
@@ -148,3 +151,8 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
     ):
         app.include_router(router)
     return app
+
+
+# Start commands written as `uvicorn backend.main:app` (without --factory)
+# keep working: uvicorn sees that `app` is a callable factory and calls it.
+app = create_app

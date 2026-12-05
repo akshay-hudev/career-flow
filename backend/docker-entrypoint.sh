@@ -1,5 +1,6 @@
 #!/bin/sh
-# Apply migrations, then start the API.
+# Apply migrations, then start the API. Used as the Docker CMD and as the
+# start command on Render's native Python runtime.
 #
 # Render's free plan has no pre-deploy hook, so migrations run here. That is
 # safe with a single instance; with several instances, run
@@ -10,9 +11,10 @@ if [ "${RUN_MIGRATIONS:-true}" = "true" ]; then
   alembic -c backend/alembic.ini upgrade head
 fi
 
-# --proxy-headers: trust X-Forwarded-For from the platform's proxy so rate
-# limits see the real client IP. Only safe behind a trusted proxy (Render).
+# X-Forwarded-For is handled inside the app, which trusts only the proxy
+# networks in TRUSTED_PROXIES (backend/proxy.py), so uvicorn's own proxy
+# handling is switched off instead of being configured a second time.
 exec uvicorn backend.main:create_app --factory \
   --host 0.0.0.0 --port "${PORT:-8000}" \
-  --proxy-headers --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-*}" \
+  --no-proxy-headers \
   --no-access-log

@@ -103,8 +103,8 @@ def _limiter(request: Request) -> RateLimiter:
 
 
 def client_ip(request: Request) -> str:
-    # Uvicorn runs with --proxy-headers behind Render's proxy, so
-    # request.client is the original client address.
+    # TrustedProxyMiddleware has already replaced the proxy's address with the
+    # right-most untrusted X-Forwarded-For entry (see backend/proxy.py).
     return request.client.host if request.client else "unknown"
 
 

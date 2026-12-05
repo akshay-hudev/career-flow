@@ -149,6 +149,7 @@ class RequestContextMiddleware:
                 extra={
                     "method": scope.get("method"),
                     "path": scope.get("path"),
+                    "client_ip": scope["client"][0] if scope.get("client") else None,
                     "status": status_code,
                     "duration_ms": round((time.perf_counter() - started) * 1000, 1),
                 },
