@@ -139,7 +139,11 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         expose_headers=["X-Request-ID", "Retry-After"],
         max_age=600,
     )
-    app.add_middleware(TrustedProxyMiddleware, trusted=settings.TRUSTED_PROXIES)
+    app.add_middleware(
+        TrustedProxyMiddleware,
+        trusted=settings.TRUSTED_PROXIES,
+        client_entry=settings.FORWARDED_CLIENT_ENTRY,
+    )
 
     for router in (
         health.router,
