@@ -1,13 +1,16 @@
-# Render Blueprint for the API (free plan: the instance sleeps after ~15 min
-# idle and takes up to a minute to wake). Values marked sync:false are set in
-# the Render dashboard. See docs/deployment.md.
+# Render Blueprint for the API, matching the live service: Render's native
+# Python runtime on the free plan (the instance sleeps after ~15 min idle and
+# takes up to a minute to wake). The start script is the same one the Docker
+# image runs: migrations, then uvicorn. Python 3.12 comes from .python-version.
+# Values marked sync:false are set in the Render dashboard. See docs/deployment.md.
 services:
   - type: web
     name: career-flow-api
-    runtime: docker
+    runtime: python
     plan: free
-    dockerfilePath: ./backend/Dockerfile
-    dockerContext: .
+    region: oregon
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: sh backend/docker-entrypoint.sh
     healthCheckPath: /health
     envVars:
       - key: APP_ENV
@@ -17,16 +20,8 @@ services:
       - key: SECRET_KEY
         generateValue: true
       - key: CORS_ORIGINS
+        value: https://career-platform-delta.vercel.app
+      - key: JOB_PROVIDER # "demo" until ADZUNA_APP_ID/ADZUNA_APP_KEY are added
         sync: false
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GEMINI_MODEL
-        value: gemini-3.5-flash-lite
-      - key: JOB_PROVIDER
-        value: adzuna
-      - key: ADZUNA_APP_ID
-        sync: false
-      - key: ADZUNA_APP_KEY
-        sync: false
-      - key: REDIS_URL
+      - key: GEMINI_API_KEY # optional: guidance runs in degraded mode without it
         sync: false

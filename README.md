@@ -32,8 +32,8 @@ applications from "saved" to "offer".
 flowchart LR
     U[Browser<br/>React 18 + TypeScript SPA<br/>Vercel] -->|HTTPS, Bearer JWT| API
 
-    subgraph API[FastAPI on Render · Docker]
-        MW[Middleware<br/>request ID · access log · body-size limit · CORS]
+    subgraph API[FastAPI on Render]
+        MW[Middleware<br/>trusted-proxy client IP · request ID · access log · body-size limit · CORS]
         R[Routers<br/>auth · resume · jobs · match · interview · health]
         S[Services<br/>resume parser · TF-IDF matcher · job search · guidance]
         MW --> R --> S
@@ -67,6 +67,7 @@ backend/
   observability.py   JSON logs, request IDs, body-size limit
   errors.py          error types and the single error response shape
   rate_limit.py      fixed-window limits (Redis or in-memory)
+  proxy.py           client IP from X-Forwarded-For, trusting only known proxies
   repository.py      owner-scoped queries
   routers/           HTTP layer
   services/          skills, resume_parser, semantic_matcher, job_search, cache, llm, guidance
@@ -163,8 +164,9 @@ renames `ats_score` to `completeness_score`.
 | Redis optional, in-process TTL cache otherwise | One less paid service on a free deployment; Redis errors fall back per call instead of failing requests | Without Redis, cache and rate limits are per process and reset on restart |
 | Sync SQLAlchemy, async only where it matters | DB queries are short; LLM and Adzuna calls are long and run on the event loop with timeouts. DB work in async endpoints runs in the threadpool | Two concurrency styles in one codebase |
 | Fixed-window rate limits | Simple, one Redis round trip | Up to 2× the limit across a window boundary |
+| X-Forwarded-For trusted only from listed proxies (`TRUSTED_PROXIES`: Render's private network, Cloudflare's published ranges) | The client IP is the right-most untrusted entry, so a client cannot pick its own IP and dodge per-IP limits. Done in the app, so every start command behaves the same and tests cover it | The Cloudflare list has to be refreshed if Cloudflare adds ranges; a missing range logs `proxy_peer_not_trusted` |
 | JWT in `localStorage`, 24 h expiry, no refresh token | Simple cross-origin setup (Vercel + Render) without cookies or CSRF handling | A token stolen through XSS is valid until expiry; there is no server-side revocation |
-| Migrations run in the container entrypoint | Render's free plan has no pre-deploy hook | Unsafe with several instances starting at once (set `RUN_MIGRATIONS=false` and run them as a release step) |
+| Migrations run in the start script | Render's free plan has no pre-deploy hook | Unsafe with several instances starting at once (set `RUN_MIGRATIONS=false` and run them as a release step) |
 | Settings default to production | A missing variable fails closed: weak `SECRET_KEY`, wildcard CORS or missing Adzuna keys stop startup | Local development needs `APP_ENV=development` |
 
 ## Failure modes
@@ -257,18 +259,19 @@ Settings are read from the environment (and `.env`) and validated at startup.
 | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | none | Required when `JOB_PROVIDER=adzuna` in production |
 | `ADZUNA_COUNTRY` | `in` | Two-letter Adzuna country code |
 | `GEMINI_API_KEY` | none | Without it, guidance runs in degraded mode |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | `gemini-2.5-flash` is no longer offered to new API keys. In a single probe on 2026-12-05, `gemini-3.5-flash` took 20.5 s (over the 15 s timeout) and `-lite` 3.6 s |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | `gemini-2.5-flash` returns 404 for new API keys. In two small probes on 2026-12-05, `gemini-3.5-flash` took 20–22 s (over the 15 s timeout) and `-lite` 2–4 s |
 | `LLM_TIMEOUT_SECONDS` | `15` | Per attempt |
 | `LLM_MAX_ATTEMPTS` | `2` | Including the first try |
 | `REDIS_URL` | none | Enables the shared cache and rate-limit counters |
 | `CACHE_TTL_SECONDS` | `3600` | Job search cache |
 | `RATE_LIMIT_ENABLED` | `true` | |
+| `TRUSTED_PROXIES` | loopback, `10.0.0.0/8`, Cloudflare ranges | IPs or CIDRs allowed to set `X-Forwarded-For`; `*` is rejected (see `backend/proxy.py`) |
 | `MAX_UPLOAD_BYTES` | `5242880` | |
 | `JOB_SEARCH_TIMEOUT_SECONDS` | `10` | Adzuna HTTP timeout |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | `5`, `5` | Keep small for Neon's free tier |
 | `BCRYPT_ROUNDS` | `12` | Tests use 4 |
 | `LOG_LEVEL`, `LOG_JSON` | `INFO`, `true` | JSON lines include `request_id` |
-| `RUN_MIGRATIONS` | `true` | Container entrypoint only |
+| `RUN_MIGRATIONS` | `true` | Read by `backend/docker-entrypoint.sh` |
 | `VITE_API_URL` (frontend build) | empty | API origin without trailing slash; empty in development (Vite proxy) |
 
 **Which cache runs in production:** the in-process cache, unless `REDIS_URL` is
@@ -289,7 +292,7 @@ ruff check . && ruff format --check . && mypy .
 cd frontend && npm run lint && npm run typecheck && npm test && npm run build
 ```
 
-What the backend suite covers (117 tests; 97% line coverage of `backend/`, measured
+What the backend suite covers (131 tests; 97% line coverage of `backend/`, measured
 locally with PostgreSQL 16 and Redis 7):
 
 - The schema comes from `alembic upgrade head`, not `create_all`. One test compares
@@ -303,6 +306,9 @@ locally with PostgreSQL 16 and Redis 7):
   invalid output, retry and timeout policy (including that a slow model call does not
   block the event loop), Adzuna normalisation and retries, cache keys and Redis
   fallback, rate limits, readiness, CORS, error shape.
+- Client IP resolution: a forged `X-Forwarded-For` entry is ignored, Cloudflare's hop
+  is skipped, an untrusted peer cannot set the header, and rotating forged values
+  does not get past the login limit.
 
 The frontend has 12 Vitest tests (cold-start monitor, error mapping, job card and
 degraded advice rendering).
@@ -319,8 +325,10 @@ CI (`.github/workflows/ci.yml`) runs on every pull request:
 
 ## Deployment
 
-See [docs/deployment.md](docs/deployment.md). In short: the API is the Docker
-image in `backend/Dockerfile` on Render (`render.yaml`), the database is Neon
+See [docs/deployment.md](docs/deployment.md). In short: the API runs on Render's
+native Python runtime (free plan), installing `backend/requirements.txt` and
+starting through `backend/docker-entrypoint.sh` (migrations, then uvicorn), the
+same script the Docker image in `backend/Dockerfile` runs. The database is Neon
 PostgreSQL, and the frontend is the `frontend/` directory on Vercel with
 `VITE_API_URL` set to the Render URL.
 

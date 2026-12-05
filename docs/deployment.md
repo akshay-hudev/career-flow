@@ -2,23 +2,42 @@
 
 | Part | Where | Source |
 |---|---|---|
-| API | Render web service `career-flow-api` (Docker, free plan) | `backend/Dockerfile`, `render.yaml` |
+| API | Render web service `career-flow-api`, native Python 3.12 runtime, free plan | `render.yaml`, `backend/docker-entrypoint.sh` |
 | Database | Neon PostgreSQL | `DATABASE_URL` on Render |
 | Frontend | Vercel project `career-platform`, root directory `frontend` | `frontend/vercel.json` |
 | Cache (optional) | Any Redis, e.g. Upstash free tier | `REDIS_URL` on Render |
 
 ## API (Render)
 
-The image's entrypoint (`backend/docker-entrypoint.sh`) runs
-`alembic -c backend/alembic.ini upgrade head` and then:
+- Build command: `pip install -r backend/requirements.txt` (Python version from `.python-version`).
+- Start command: `sh backend/docker-entrypoint.sh`, which runs
+  `alembic -c backend/alembic.ini upgrade head` and then
+  `uvicorn backend.main:create_app --factory --host 0.0.0.0 --port $PORT --no-proxy-headers --no-access-log`.
+  The Docker image (`backend/Dockerfile`, used by CI and `docker compose`) runs the
+  same script.
+
+### Client IPs behind Render and Cloudflare
+
+Requests reach the app through Cloudflare and Render's load balancer, which connects
+from Render's private network. Each proxy appends the address it saw to
+`X-Forwarded-For`; anything to the left of those entries was sent by the client. The
+app (`backend/proxy.py`) only reads the header when the direct peer is in
+`TRUSTED_PROXIES` and takes the right-most address that is not a trusted proxy.
+Uvicorn's own proxy handling is turned off so the rule is applied once.
+
+Do not use `--forwarded-allow-ips=*`: uvicorn then takes the left-most entry, which
+the client controls, and per-IP login and sign-up limits can be bypassed by sending a
+different `X-Forwarded-For` value with each request.
+
+To check a deployment, send a forged header and look at the `client_ip` field of the
+`request` log line; it must be your real address, not the forged one:
 
 ```
-uvicorn backend.main:create_app --factory --host 0.0.0.0 --port $PORT \
-  --proxy-headers --forwarded-allow-ips=* --no-access-log
+curl -s -o /dev/null -H "X-Forwarded-For: 203.0.113.7" https://career-flow-api-eie4.onrender.com/health
 ```
 
-`--proxy-headers` makes rate limits see the client IP from Render's proxy. Only
-use `--forwarded-allow-ips=*` behind a trusted proxy.
+A `proxy_peer_not_trusted` warning in the logs means the proxy connects from a
+network that is missing from `TRUSTED_PROXIES`.
 
 Environment variables (see the README's configuration table for all of them):
 
@@ -28,8 +47,9 @@ Environment variables (see the README's configuration table for all of them):
 | `DATABASE_URL` | Neon connection string (`postgres://…?sslmode=require`) |
 | `SECRET_KEY` | 32+ random characters (`render.yaml` generates one) |
 | `CORS_ORIGINS` | `https://career-platform-delta.vercel.app` (plus any other exact origins) |
-| `JOB_PROVIDER` | `adzuna` with `ADZUNA_APP_ID` and `ADZUNA_APP_KEY`, or `demo` |
+| `JOB_PROVIDER` | `adzuna` with `ADZUNA_APP_ID` and `ADZUNA_APP_KEY`, or `demo` (the live service uses `demo` until Adzuna keys are added) |
 | `GEMINI_API_KEY` | Google AI Studio key (optional; degraded mode without it) |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` (the default) |
 | `REDIS_URL` | optional |
 
 The app refuses to start in production if `SECRET_KEY` is weak, `CORS_ORIGINS` is
@@ -44,7 +64,9 @@ Migrations: `002_constraints_indexes_cleanup` removes duplicate saved jobs
 (keeping the earliest), clears match scores saved by the old ranking code, drops
 `resumes.embedding_json` and the unused `job_searches` table, and renames
 `resumes.ats_score`. Take a Neon branch or backup before the first deploy of this
-version. Downgrade is supported but cannot restore dropped data.
+version. Downgrade is supported but cannot restore dropped data. For the production
+rollout, the Neon branch `pre-migration-002-backup` was created from `main` first,
+and the migration was rehearsed on a second, throwaway branch copy of production.
 
 With more than one instance, set `RUN_MIGRATIONS=false` and run the migration as
 a separate release step so instances do not race.
