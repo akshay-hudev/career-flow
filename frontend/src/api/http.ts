@@ -48,11 +48,25 @@ export function toApiError(error: unknown): ApiError {
   return new ApiError('Something went wrong. Please try again.', 0, 'unknown')
 }
 
+// Requests that change state. After an ambiguous failure (no response, or a
+// gateway timeout) the API may already have applied them, so they are not
+// retried automatically: a repeat would upload a resume twice or report a
+// fresh sign-up as "already registered".
+const NOT_SAFE_TO_REPEAT = ['/resume/upload', '/jobs/save', '/auth/register']
+
 /** Errors produced by the hosting platform (not our API) while the instance starts. */
-function isColdStartFailure(error: AxiosError): boolean {
-  if (!error.response) return error.code !== AxiosError.ERR_CANCELED
-  const isOurError = Boolean((error.response.data as Partial<ErrorBody> | undefined)?.error)
-  return !isOurError && [502, 503, 504].includes(error.response.status)
+export function isColdStartFailure(error: AxiosError): boolean {
+  if (error.code === AxiosError.ERR_CANCELED) return false
+  const status = error.response?.status
+  const isOurError = Boolean((error.response?.data as Partial<ErrorBody> | undefined)?.error)
+  if (isOurError) return false
+  // 502/503: the platform answered because no instance was ready to take the request.
+  if (status === 502 || status === 503) return true
+  const ambiguous = status === undefined || status === 504
+  const url = error.config?.url ?? ''
+  const method = (error.config?.method ?? 'get').toLowerCase()
+  const repeatable = method !== 'post' || !NOT_SAFE_TO_REPEAT.some((path) => url.startsWith(path))
+  return ambiguous && repeatable
 }
 
 type RetriableConfig = InternalAxiosRequestConfig & { _coldStartRetried?: boolean }

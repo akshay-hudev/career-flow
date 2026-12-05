@@ -173,7 +173,7 @@ renames `ats_score` to `completeness_score`.
 
 | Failure | Behaviour |
 |---|---|
-| API asleep (Render free plan) | The SPA polls `/health`, shows a banner with elapsed time, then sends the queued request; network errors and platform 502/503/504 are retried once; after 2 minutes it shows "not responding" with a retry button |
+| API asleep (Render free plan) | The SPA polls `/health`, shows a banner with elapsed time, then sends the queued request; platform 502/503 responses are retried once, and so are network errors and 504s except for uploads, saves and sign-ups (which the API may already have applied); after 2 minutes it shows "not responding" with a retry button |
 | Gemini slow, rate-limited or down | Each attempt is limited to `LLM_TIMEOUT_SECONDS` (15 s); timeouts, 429, 5xx and invalid JSON are retried with jittered backoff up to `LLM_MAX_ATTEMPTS` (2); then `degraded: true` with rule-based content and a notice. 400/403 are not retried |
 | Gemini returns malformed or out-of-range JSON | Rejected by Pydantic and treated as a failure (retry, then degraded) |
 | `GEMINI_API_KEY` not set | Startup warning; guidance endpoints answer in degraded mode |
@@ -310,7 +310,7 @@ locally with PostgreSQL 16 and Redis 7):
   is skipped, an untrusted peer cannot set the header, and rotating forged values
   does not get past the login limit.
 
-The frontend has 12 Vitest tests (cold-start monitor, error mapping, job card and
+The frontend has 15 Vitest tests (cold-start monitor, retry rules, error mapping, job card and
 degraded advice rendering).
 
 CI (`.github/workflows/ci.yml`) runs on every pull request:
