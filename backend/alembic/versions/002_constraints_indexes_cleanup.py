@@ -27,6 +27,7 @@ Create Date: 2026-12-04
 from collections.abc import Sequence
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "002_constraints_indexes_cleanup"
@@ -53,7 +54,9 @@ def upgrade() -> None:
     )
 
     # --- saved_jobs: data fixes before tightening constraints -----------------
-    op.execute("UPDATE saved_jobs SET job_external_id = 'legacy-' || id WHERE job_external_id IS NULL")
+    op.execute(
+        "UPDATE saved_jobs SET job_external_id = 'legacy-' || id WHERE job_external_id IS NULL"
+    )
     op.execute(
         """
         DELETE FROM saved_jobs a
@@ -74,9 +77,7 @@ def upgrade() -> None:
         nullable=False,
         server_default="saved",
     )
-    op.alter_column(
-        "saved_jobs", "job_url", existing_type=sa.String(512), type_=sa.String(1024)
-    )
+    op.alter_column("saved_jobs", "job_url", existing_type=sa.String(512), type_=sa.String(1024))
     op.create_unique_constraint(
         "uq_saved_jobs_user_id_job_external_id", "saved_jobs", ["user_id", "job_external_id"]
     )
@@ -102,7 +103,12 @@ def upgrade() -> None:
     )
     _drop_foreign_key("saved_jobs", "user_id")
     op.create_foreign_key(
-        "fk_saved_jobs_user_id_users", "saved_jobs", "users", ["user_id"], ["id"], ondelete="CASCADE"
+        "fk_saved_jobs_user_id_users",
+        "saved_jobs",
+        "users",
+        ["user_id"],
+        ["id"],
+        ondelete="CASCADE",
     )
     _drop_foreign_key("saved_jobs", "resume_id")
     op.create_foreign_key(
@@ -136,7 +142,10 @@ def downgrade() -> None:
         sa.Column("location", sa.String(255), nullable=True),
         sa.Column("results_count", sa.Integer(), nullable=True),
         sa.Column(
-            "searched_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True
+            "searched_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=True,
         ),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], name="job_searches_user_id_fkey"),
         sa.PrimaryKeyConstraint("id", name="job_searches_pkey"),

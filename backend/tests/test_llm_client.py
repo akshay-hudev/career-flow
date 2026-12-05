@@ -7,15 +7,28 @@ import pytest
 from google.genai import errors as genai_errors
 from pydantic import BaseModel
 
-from backend.services.llm import GeminiClient, LLMError, LLMNotConfiguredError, UnconfiguredLLMClient
+from backend.services.llm import (
+    GeminiClient,
+    LLMError,
+    LLMNotConfiguredError,
+    UnconfiguredLLMClient,
+)
 
 
 class Out(BaseModel):
     answer: str
 
 
-def _client(responses: list[object], *, timeout: float = 1.0, attempts: int = 3) -> tuple[GeminiClient, list[int]]:
-    client = GeminiClient("test-key", "test-model", timeout_seconds=timeout, max_attempts=attempts, backoff_base_seconds=0)
+def _client(
+    responses: list[object], *, timeout: float = 1.0, attempts: int = 3
+) -> tuple[GeminiClient, list[int]]:
+    client = GeminiClient(
+        "test-key",
+        "test-model",
+        timeout_seconds=timeout,
+        max_attempts=attempts,
+        backoff_base_seconds=0,
+    )
     calls: list[int] = []
 
     async def fake_call(prompt: str) -> str:
@@ -61,7 +74,9 @@ async def test_timeout_is_enforced_per_attempt() -> None:
 
 
 async def test_does_not_retry_permanent_client_errors() -> None:
-    bad_key = genai_errors.ClientError(403, {"error": {"code": 403, "message": "forbidden", "status": "PERMISSION_DENIED"}})
+    bad_key = genai_errors.ClientError(
+        403, {"error": {"code": 403, "message": "forbidden", "status": "PERMISSION_DENIED"}}
+    )
     client, calls = _client([bad_key])
     with pytest.raises(LLMError):
         await client.generate("p", Out, operation="t")
@@ -69,8 +84,12 @@ async def test_does_not_retry_permanent_client_errors() -> None:
 
 
 async def test_retries_rate_limit_and_server_errors() -> None:
-    limited = genai_errors.ClientError(429, {"error": {"code": 429, "message": "slow down", "status": "RESOURCE_EXHAUSTED"}})
-    server = genai_errors.ServerError(503, {"error": {"code": 503, "message": "busy", "status": "UNAVAILABLE"}})
+    limited = genai_errors.ClientError(
+        429, {"error": {"code": 429, "message": "slow down", "status": "RESOURCE_EXHAUSTED"}}
+    )
+    server = genai_errors.ServerError(
+        503, {"error": {"code": 503, "message": "busy", "status": "UNAVAILABLE"}}
+    )
     client, calls = _client([limited, server, '{"answer": "fine"}'])
     assert (await client.generate("p", Out, operation="t")).answer == "fine"
     assert len(calls) == 3

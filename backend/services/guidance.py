@@ -159,7 +159,7 @@ QUESTION_STYLES: dict[QuestionType, str] = {
 _FALLBACK_QUESTIONS: dict[QuestionType, list[tuple[str, str, str]]] = {
     "technical": [
         ("Walk me through the architecture of a project you built. Why those components?",
-         "Describe components and data flow, then justify two decisions with trade-offs.", "medium"),
+         "Describe components and data flow, then justify two decisions with trade-offs.", "medium"),  # noqa: E501
         ("How would you find and fix a slow API endpoint in production?",
          "Measure first (logs, traces, query plans), form a hypothesis, fix, verify.", "medium"),
         ("Explain the difference between a process and a thread, and when you'd use each.",
@@ -195,7 +195,7 @@ _FALLBACK_QUESTIONS: dict[QuestionType, list[tuple[str, str, str]]] = {
 def _fallback_questions(question_type: QuestionType, count: int) -> list[InterviewQuestion]:
     rows = _FALLBACK_QUESTIONS[question_type]
     return [
-        InterviewQuestion(question=q, ideal_answer_framework=f, difficulty=d)  # type: ignore[arg-type]
+        InterviewQuestion(question=q, ideal_answer_framework=f, difficulty=d)
         for q, f, d in rows[:count]
     ]
 

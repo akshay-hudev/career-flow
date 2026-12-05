@@ -24,8 +24,13 @@ def test_ready_is_503_when_database_is_down(migrated_db: str) -> None:
 
 
 def test_request_id_is_echoed_or_generated(client: TestClient) -> None:
-    assert client.get("/health", headers={"X-Request-ID": "trace-12345678"}).headers["x-request-id"] == "trace-12345678"
-    generated = client.get("/health", headers={"X-Request-ID": "bad id with spaces"}).headers["x-request-id"]
+    assert (
+        client.get("/health", headers={"X-Request-ID": "trace-12345678"}).headers["x-request-id"]
+        == "trace-12345678"
+    )
+    generated = client.get("/health", headers={"X-Request-ID": "bad id with spaces"}).headers[
+        "x-request-id"
+    ]
     assert len(generated) == 32 and " " not in generated
 
 
@@ -55,12 +60,17 @@ def test_unhandled_exception_is_a_generic_500(migrated_db: str) -> None:
 
 def test_cors_allows_only_configured_origins(client: TestClient) -> None:
     def preflight(origin: str) -> dict[str, str]:
-        return dict(client.options(
-            "/api/v1/auth/login",
-            headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
-        ).headers)
+        return dict(
+            client.options(
+                "/api/v1/auth/login",
+                headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+            ).headers
+        )
 
-    assert preflight("http://localhost:5173").get("access-control-allow-origin") == "http://localhost:5173"
+    assert (
+        preflight("http://localhost:5173").get("access-control-allow-origin")
+        == "http://localhost:5173"
+    )
     assert "access-control-allow-origin" not in preflight("https://evil.example")
 
 

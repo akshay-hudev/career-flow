@@ -38,7 +38,9 @@ async def ready(request: Request) -> JSONResponse:
         logger.warning("readiness_db_failed", extra={"error_type": type(exc).__name__})
         checks["database"] = "unavailable"
     if cache.backend == "redis":
-        checks["cache"] = "redis" if await cache.ping() else "redis-unavailable (in-process fallback)"
+        checks["cache"] = (
+            "redis" if await cache.ping() else "redis-unavailable (in-process fallback)"
+        )
     else:
         checks["cache"] = "in-process"
     ok = checks["database"] == "ok"

@@ -6,8 +6,8 @@ import uuid
 
 import pytest
 
-from backend.rate_limit import Limit, MemoryWindowStore, RateLimiter, RedisWindowStore
 from backend.errors import RateLimitedError
+from backend.rate_limit import Limit, MemoryWindowStore, RateLimiter, RedisWindowStore
 from backend.schemas.jobs import JobPosting
 from backend.services import cache as cache_module
 from backend.services.cache import RedisCache, TTLCache, build_cache
@@ -38,14 +38,18 @@ async def test_ttl_cache_evicts_least_recently_used() -> None:
 
 def test_cache_key_covers_every_parameter_and_normalises() -> None:
     base = JobQuery("Python Developer", "India", 20)
-    assert base.cache_key("adzuna") == JobQuery("  python   developer ", "INDIA", 20).cache_key("adzuna")
+    assert base.cache_key("adzuna") == JobQuery("  python   developer ", "INDIA", 20).cache_key(
+        "adzuna"
+    )
     variants = [
         JobQuery("Python Developer", "India", 10),
         JobQuery("Python Developer", "Pune", 20),
         JobQuery("Python Developer", "India", 20, page=2),
         JobQuery("Java Developer", "India", 20),
     ]
-    keys = {base.cache_key("adzuna"), base.cache_key("demo")} | {v.cache_key("adzuna") for v in variants}
+    keys = {base.cache_key("adzuna"), base.cache_key("demo")} | {
+        v.cache_key("adzuna") for v in variants
+    }
     assert len(keys) == 6
 
 

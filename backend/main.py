@@ -19,7 +19,11 @@ from backend import __version__
 from backend.config import Settings, get_settings
 from backend.database import Database
 from backend.errors import register_error_handlers
-from backend.observability import BodySizeLimitMiddleware, RequestContextMiddleware, configure_logging
+from backend.observability import (
+    BodySizeLimitMiddleware,
+    RequestContextMiddleware,
+    configure_logging,
+)
 from backend.rate_limit import MemoryWindowStore, RateLimiter, RedisWindowStore
 from backend.routers import auth, health, interview, jobs, match, resume
 from backend.services.cache import RedisCache, build_cache
@@ -69,7 +73,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     cache = build_cache(settings.REDIS_URL)
     memory_store = MemoryWindowStore()
     store = (
-        RedisWindowStore(cache.client, memory_store) if isinstance(cache, RedisCache) else memory_store
+        RedisWindowStore(cache.client, memory_store)
+        if isinstance(cache, RedisCache)
+        else memory_store
     )
     app.state.cache = cache
     app.state.rate_limiter = RateLimiter(store, enabled=settings.RATE_LIMIT_ENABLED)
@@ -108,7 +114,9 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
     )
     app.state.settings = settings
     app.state.database = Database(
-        settings.DATABASE_URL, pool_size=settings.DB_POOL_SIZE, max_overflow=settings.DB_MAX_OVERFLOW
+        settings.DATABASE_URL,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
     )
     app.state.llm = llm  # tests inject a fake; otherwise built at startup
 
@@ -130,6 +138,13 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         max_age=600,
     )
 
-    for router in (health.router, auth.router, resume.router, jobs.router, match.router, interview.router):
+    for router in (
+        health.router,
+        auth.router,
+        resume.router,
+        jobs.router,
+        match.router,
+        interview.router,
+    ):
         app.include_router(router)
     return app

@@ -7,6 +7,7 @@ from the LLM or job provider, and any stack trace.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -203,10 +204,8 @@ class BodySizeLimitMiddleware:
             if not exceeded:
                 await send(message)
 
-        try:
+        with contextlib.suppress(_BodyTooLarge):
             await self.app(scope, limited_receive, guarded_send)
-        except _BodyTooLarge:
-            pass
         if exceeded:
             await too_large(scope, receive, send)
 

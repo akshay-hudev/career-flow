@@ -26,7 +26,9 @@ def two_users(
     return {"alice": alice, "bob": bob, "resume_id": resume["id"], "job_id": saved.json()["id"]}
 
 
-def test_cannot_read_or_delete_another_users_resume(client: TestClient, two_users: dict[str, Any]) -> None:
+def test_cannot_read_or_delete_another_users_resume(
+    client: TestClient, two_users: dict[str, Any]
+) -> None:
     bob, rid = two_users["bob"], two_users["resume_id"]
     assert client.get(f"/api/v1/resume/{rid}", headers=bob).status_code == 404
     assert client.delete(f"/api/v1/resume/{rid}", headers=bob).status_code == 404
@@ -35,12 +37,20 @@ def test_cannot_read_or_delete_another_users_resume(client: TestClient, two_user
     assert client.get(f"/api/v1/resume/{rid}", headers=two_users["alice"]).status_code == 200
 
 
-def test_cannot_use_another_users_resume_anywhere(client: TestClient, two_users: dict[str, Any]) -> None:
+def test_cannot_use_another_users_resume_anywhere(
+    client: TestClient, two_users: dict[str, Any]
+) -> None:
     bob, rid = two_users["bob"], two_users["resume_id"]
-    search = client.post("/api/v1/jobs/search", json={"query": "python", "resume_id": rid}, headers=bob)
+    search = client.post(
+        "/api/v1/jobs/search", json={"query": "python", "resume_id": rid}, headers=bob
+    )
     advice = client.post(
         "/api/v1/match/advice",
-        json={"resume_id": rid, "job_title": "Dev", "job_description": "Python developer role " * 3},
+        json={
+            "resume_id": rid,
+            "job_title": "Dev",
+            "job_description": "Python developer role " * 3,
+        },
         headers=bob,
     )
     questions = client.post(
@@ -54,9 +64,16 @@ def test_cannot_use_another_users_resume_anywhere(client: TestClient, two_users:
     assert [r.status_code for r in (search, advice, questions, save)] == [404, 404, 404, 404]
 
 
-def test_cannot_change_another_users_saved_job(client: TestClient, two_users: dict[str, Any]) -> None:
+def test_cannot_change_another_users_saved_job(
+    client: TestClient, two_users: dict[str, Any]
+) -> None:
     bob, jid = two_users["bob"], two_users["job_id"]
-    assert client.patch(f"/api/v1/jobs/saved/{jid}/status", json={"status": "applied"}, headers=bob).status_code == 404
+    assert (
+        client.patch(
+            f"/api/v1/jobs/saved/{jid}/status", json={"status": "applied"}, headers=bob
+        ).status_code
+        == 404
+    )
     assert client.delete(f"/api/v1/jobs/saved/{jid}", headers=bob).status_code == 404
     assert client.get("/api/v1/jobs/saved", headers=bob).json() == []
     owner_view = client.get("/api/v1/jobs/saved", headers=two_users["alice"]).json()

@@ -110,5 +110,10 @@ def test_legacy_passwordless_account_cannot_sign_in(client: TestClient) -> None:
 
 def test_removed_endpoints_are_gone(client: TestClient, auth: dict[str, str]) -> None:
     # POST /users let any signed-in user create password-less accounts for any e-mail.
-    assert client.post("/api/v1/users/", json={"email": "x@y.z", "name": "x"}, headers=auth).status_code == 404
+    assert (
+        client.post(
+            "/api/v1/users/", json={"email": "x@y.z", "name": "x"}, headers=auth
+        ).status_code
+        == 404
+    )
     assert client.post("/api/v1/agent/run", headers=auth).status_code == 404

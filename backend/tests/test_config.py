@@ -69,7 +69,7 @@ def test_development_generates_an_ephemeral_secret() -> None:
     ],
 )
 def test_cors_parsing(raw: str, expected: list[str]) -> None:
-    assert prod(CORS_ORIGINS=raw).CORS_ORIGINS == expected
+    assert expected == prod(CORS_ORIGINS=raw).CORS_ORIGINS
 
 
 @pytest.mark.parametrize(

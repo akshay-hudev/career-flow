@@ -14,8 +14,12 @@ def _post(client: TestClient, headers: dict[str, str], data: bytes, name: str = 
     )
 
 
-def test_upload_parses_skills_and_score(client: TestClient, auth: dict[str, str], resume_pdf: bytes, fake_llm: FakeLLM) -> None:
-    fake_llm.script("resume_summary", {"summary": "Backend engineer focused on Python APIs and PostgreSQL."})
+def test_upload_parses_skills_and_score(
+    client: TestClient, auth: dict[str, str], resume_pdf: bytes, fake_llm: FakeLLM
+) -> None:
+    fake_llm.script(
+        "resume_summary", {"summary": "Backend engineer focused on Python APIs and PostgreSQL."}
+    )
     res = _post(client, auth, resume_pdf)
     assert res.status_code == 201
     body = res.json()
@@ -26,7 +30,9 @@ def test_upload_parses_skills_and_score(client: TestClient, auth: dict[str, str]
     assert body["parsed_data"]["summary"].startswith("Backend engineer focused")
 
 
-def test_llm_failure_is_reported_not_hidden(client: TestClient, auth: dict[str, str], resume_pdf: bytes) -> None:
+def test_llm_failure_is_reported_not_hidden(
+    client: TestClient, auth: dict[str, str], resume_pdf: bytes
+) -> None:
     # FakeLLM fails unscripted operations.
     body = _post(client, auth, resume_pdf).json()
     assert body["degraded"] is True
@@ -60,7 +66,8 @@ def test_rejects_file_over_the_size_cap(migrated_db: str, resume_pdf: bytes) -> 
     app = create_app(make_settings(MAX_UPLOAD_BYTES=1024), llm=FakeLLM())
     with TestClient(app) as c:
         token = c.post(
-            "/api/v1/auth/register", json={"email": "big@example.com", "name": "B", "password": "long-enough-pw"}
+            "/api/v1/auth/register",
+            json={"email": "big@example.com", "name": "B", "password": "long-enough-pw"},
         ).json()["access_token"]
         res = _post(c, {"Authorization": f"Bearer {token}"}, resume_pdf + b"%" * 2048)
         assert res.status_code == 413

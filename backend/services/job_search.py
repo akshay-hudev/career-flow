@@ -127,10 +127,10 @@ class AdzunaProvider:
             if isinstance(location, dict)
             else None,
             description=clean_text(raw.get("description")) or None,
-            salary_min=raw.get("salary_min") or None,  # type: ignore[arg-type]
-            salary_max=raw.get("salary_max") or None,  # type: ignore[arg-type]
-            job_url=raw.get("redirect_url") or None,  # type: ignore[arg-type]
-            posted_at=raw.get("created") or None,  # type: ignore[arg-type]
+            salary_min=raw.get("salary_min") or None,
+            salary_max=raw.get("salary_max") or None,
+            job_url=raw.get("redirect_url") or None,
+            posted_at=raw.get("created") or None,
         )
 
     async def search(self, query: JobQuery) -> list[JobPosting]:
@@ -180,7 +180,7 @@ _DEMO_JOBS: list[dict[str, str]] = [
                     "Model data in PostgreSQL and a cloud warehouse on GCP."},
     {"title": "Machine Learning Engineer", "company": "Demo Health AI", "location": "Chennai",
      "description": "Train and deploy models with Python, PyTorch and scikit-learn. Build NLP "
-                    "features, evaluate them offline, and serve them behind REST APIs with Docker."},
+                    "features, evaluate them offline, and serve them behind REST APIs with Docker."},  # noqa: E501
     {"title": "DevOps Engineer", "company": "Demo Cloud", "location": "Gurugram",
      "description": "Run Kubernetes clusters on AWS with Terraform. Own CI/CD pipelines, "
                     "observability and incident response. Linux and Bash scripting required."},

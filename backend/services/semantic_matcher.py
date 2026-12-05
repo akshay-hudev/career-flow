@@ -92,7 +92,7 @@ def compute_match(resume_text: str, job_text: str) -> MatchResult:
     return match_jobs(resume_text, [job_text])[0]
 
 
-def rank_jobs(
+def rank_jobs[T](
     resume_text: str, jobs: Sequence[T], text_of: Callable[[T], str]
 ) -> list[tuple[T, MatchResult]]:
     """Return ``(job, match)`` pairs sorted by descending score.

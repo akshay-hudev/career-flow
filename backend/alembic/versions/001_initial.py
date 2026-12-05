@@ -4,15 +4,18 @@ Revision ID: 001_initial
 Revises:
 Create Date: 2025-01-01 00:00:00.000000
 """
-from typing import Sequence, Union
-from alembic import op
+
+from collections.abc import Sequence
+
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+from alembic import op
+
 revision: str = "001_initial"
-down_revision: Union[str, None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
@@ -23,7 +26,9 @@ def upgrade() -> None:
         sa.Column("email", sa.String(255), nullable=False),
         sa.Column("name", sa.String(255), nullable=False),
         sa.Column("hashed_password", sa.String(255), nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index("ix_users_id", "users", ["id"], unique=False)
@@ -39,7 +44,12 @@ def upgrade() -> None:
         sa.Column("parsed_data", postgresql.JSON(astext_type=sa.Text()), nullable=True),
         sa.Column("embedding_json", postgresql.JSON(astext_type=sa.Text()), nullable=True),
         sa.Column("ats_score", sa.Float(), nullable=True),
-        sa.Column("uploaded_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.Column(
+            "uploaded_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=True,
+        ),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"]),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -53,7 +63,12 @@ def upgrade() -> None:
         sa.Column("query", sa.String(255), nullable=False),
         sa.Column("location", sa.String(255), nullable=True),
         sa.Column("results_count", sa.Integer(), nullable=True),
-        sa.Column("searched_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.Column(
+            "searched_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=True,
+        ),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"]),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -80,14 +95,18 @@ def upgrade() -> None:
             nullable=True,
         ),
         sa.Column("notes", sa.Text(), nullable=True),
-        sa.Column("saved_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.Column(
+            "saved_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True
+        ),
         sa.Column("applied_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"]),
         sa.ForeignKeyConstraint(["resume_id"], ["resumes.id"]),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index("ix_saved_jobs_id", "saved_jobs", ["id"], unique=False)
-    op.create_index("ix_saved_jobs_job_external_id", "saved_jobs", ["job_external_id"], unique=False)
+    op.create_index(
+        "ix_saved_jobs_job_external_id", "saved_jobs", ["job_external_id"], unique=False
+    )
 
 
 def downgrade() -> None:

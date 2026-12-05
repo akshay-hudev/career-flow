@@ -166,4 +166,4 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Load settings from the environment (and .env) once per process."""
-    return Settings()  # type: ignore[call-arg]  # DATABASE_URL comes from the environment
+    return Settings()

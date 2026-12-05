@@ -104,7 +104,9 @@ class GeminiClient:
                     extra={
                         "operation": operation,
                         "attempt": attempt,
-                        "outcome": "retry" if retryable and attempt < self._max_attempts else "fail",
+                        "outcome": "retry"
+                        if retryable and attempt < self._max_attempts
+                        else "fail",
                         "error_type": type(exc).__name__,
                         "duration_ms": round((time.perf_counter() - started) * 1000),
                     },
@@ -112,7 +114,7 @@ class GeminiClient:
                 if not retryable or attempt == self._max_attempts:
                     break
                 # Exponential backoff with full jitter.
-                await asyncio.sleep(random.uniform(0, self._backoff * 2 ** (attempt - 1)))
+                await asyncio.sleep(random.uniform(0, self._backoff * 2 ** (attempt - 1)))  # noqa: S311  (jitter, not security)
         raise LLMError(f"{operation} failed: {type(last_error).__name__}") from last_error
 
 

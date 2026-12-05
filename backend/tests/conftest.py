@@ -13,11 +13,11 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
+from alembic import command
 from backend.config import Settings, normalize_database_url
 from backend.main import create_app
 from backend.tests.helpers import FakeLLM, make_pdf
@@ -109,7 +109,9 @@ def client(settings: Settings, fake_llm: FakeLLM) -> Iterator[TestClient]:
 def register(client: TestClient) -> Callable[..., dict[str, str]]:
     """Create a user through the real API and return auth headers for them."""
 
-    def _register(email: str = "asha@example.com", password: str = "correct-horse-1") -> dict[str, str]:
+    def _register(
+        email: str = "asha@example.com", password: str = "correct-horse-1"
+    ) -> dict[str, str]:
         res = client.post(
             "/api/v1/auth/register", json={"email": email, "name": "Asha", "password": password}
         )

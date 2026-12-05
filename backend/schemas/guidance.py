@@ -39,13 +39,17 @@ Difficulty = Literal["easy", "medium", "hard"]
 class GenerateQuestionsRequest(BaseModel):
     resume_id: int
     job_title: ShortText
-    job_description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20_000)] = ""
+    job_description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20_000)] = (
+        ""
+    )
     question_type: QuestionType = "technical"
     count: int = Field(default=5, ge=1, le=10)
 
 
 class EvaluateAnswerRequest(BaseModel):
-    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=2000)]
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=5, max_length=2000)
+    ]
     user_answer: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=20, max_length=8000)
     ]
