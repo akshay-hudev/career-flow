@@ -56,8 +56,10 @@ export default function Jobs() {
       void queryClient.invalidateQueries({ queryKey: keys.savedJobs })
     },
     onError: (e: ApiError) => {
-      if (e.code === 'already_saved') void queryClient.invalidateQueries({ queryKey: keys.savedJobs })
-      else toast.error(e.message)
+      if (e.code === 'already_saved') {
+        toast(e.message)
+        void queryClient.invalidateQueries({ queryKey: keys.savedJobs })
+      } else toast.error(e.message)
     },
   })
 
