@@ -37,3 +37,9 @@ frontend/.vite/
 .DS_Store
 .vercel
 .env*
+!.env.example
+.coverage
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+frontend/coverage/

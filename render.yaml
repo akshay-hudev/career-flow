@@ -1,3 +1,6 @@
+# Render Blueprint for the API (free plan: the instance sleeps after ~15 min
+# idle and takes up to a minute to wake). Values marked sync:false are set in
+# the Render dashboard. See docs/deployment.md.
 services:
   - type: web
     name: career-flow-api
@@ -7,19 +10,23 @@ services:
     dockerContext: .
     healthCheckPath: /health
     envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
         generateValue: true
-      - key: DEBUG
-        value: "false"
       - key: CORS_ORIGINS
         sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
+      - key: JOB_PROVIDER
+        value: adzuna
       - key: ADZUNA_APP_ID
         sync: false
       - key: ADZUNA_APP_KEY
+        sync: false
+      - key: REDIS_URL
         sync: false
