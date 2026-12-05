@@ -1,308 +1,342 @@
-# CareerAI — AI-Powered Job Search Platform
+# CareerFlow
 
-A full-stack career assistant: upload a PDF resume, search jobs (Adzuna), rank
-resume-to-job matches with TF-IDF cosine similarity, and get Google Gemini–powered
-career advice and mock-interview coaching — all behind JWT user authentication.
+A job-search assistant: upload a PDF resume, search job listings, and see every
+listing ranked by how closely it matches the resume, with the skills you have and
+the ones you are missing. For any listing you can get resume suggestions,
+interview tips and a cover-letter draft, practise a mock interview, and track
+applications from "saved" to "offer".
 
-FastAPI backend + React 18 (Vite) frontend, PostgreSQL, and Redis.
+- **Live app:** https://career-platform-delta.vercel.app
+- **API:** https://career-flow-api-eie4.onrender.com (`/docs` for OpenAPI)
+- The API runs on Render's free plan, which sleeps after about 15 idle minutes.
+  The first request after that takes up to a minute; the app shows a
+  "waking up the server" banner and retries automatically.
 
-## Tech Stack
+## Contents
 
-| Layer | Technology |
-|-------|-----------|
-| Frontend | React 18 + Vite + Tailwind CSS (react-router v6, axios, react-query) |
-| Backend | FastAPI + Python 3.11 (Uvicorn) |
-| Auth | JWT (python-jose, HS256) + bcrypt password hashing |
-| Database | PostgreSQL 16 + SQLAlchemy ORM (psycopg v3) + Alembic |
-| Cache | Redis 7 (job-search results, 1 hr TTL; degrades gracefully if down) |
-| Resume parsing | pdfplumber + regex/keyword heuristics, fixed-rubric ATS score |
-| Matching | scikit-learn TF-IDF + NumPy cosine similarity |
-| AI | Google Gemini via `google-generativeai` (configurable `GEMINI_MODEL`, default 2.5 Flash) |
-| Agent | LangGraph pipeline (parse → search → rank → advice) |
-| Job data | Adzuna API over httpx (mock fallback when keys are absent) |
-| Deployment | Docker (Compose runs Postgres + Redis + backend); Railway (backend) + Vercel (frontend) in prod |
-
-> **Note:** resume parsing and matching are **not** ML/NLP embeddings — there is no
-> spaCy and no sentence-transformers in this project. Parsing is `pdfplumber` text
-> extraction plus regex/keyword heuristics against a hardcoded ~50-term skill list;
-> matching is classic TF-IDF cosine similarity.
+- [Architecture](#architecture)
+- [How ranking works](#how-ranking-works)
+- [Data model](#data-model)
+- [Design decisions and trade-offs](#design-decisions-and-trade-offs)
+- [Failure modes](#failure-modes)
+- [API](#api)
+- [Running locally](#running-locally)
+- [Configuration](#configuration)
+- [Testing and CI](#testing-and-ci)
+- [Deployment](#deployment)
+- [Known limitations](#known-limitations)
 
 ## Architecture
 
-```
-React SPA (Vite :5173)                            Vercel static
-   │  /api/v1/*   (VITE_API_URL → Railway backend in prod; Vite proxy in dev)
-   ▼
-FastAPI (:8000)        — JWT auth on protected routes
-   ├── /auth        register · login · me
-   ├── /users       create (auth) · me
-   ├── /resume      upload (pdfplumber parse + ATS score) · list · get · delete
-   ├── /jobs        search (Adzuna + Redis cache, mock fallback) · save · saved · status · delete
-   ├── /match       score (TF-IDF cosine + skill gaps) · advice (Gemini)
-   ├── /interview   questions · evaluate   (Gemini, stateless)
-   └── /agent       run   (LangGraph: parse → search → rank → advice)
-   │
-   ├── PostgreSQL   (users, resumes, saved_jobs, job_searches)
-   └── Redis        (job-search cache, 1 hr TTL)
+```mermaid
+flowchart LR
+    U[Browser<br/>React 18 + TypeScript SPA<br/>Vercel] -->|HTTPS, Bearer JWT| API
 
-External services: Adzuna API (job listings) · Google Gemini (advice, interview, summaries)
+    subgraph API[FastAPI on Render · Docker]
+        MW[Middleware<br/>request ID · access log · body-size limit · CORS]
+        R[Routers<br/>auth · resume · jobs · match · interview · health]
+        S[Services<br/>resume parser · TF-IDF matcher · job search · guidance]
+        MW --> R --> S
+    end
+
+    S -->|SQLAlchemy 2 + psycopg 3| PG[(PostgreSQL<br/>Neon)]
+    S -->|optional| RD[(Redis<br/>cache + rate-limit counters)]
+    S -->|httpx, timeout + retries| AZ[Adzuna jobs API]
+    S -->|google-genai async, timeout + retries| GM[Gemini]
 ```
 
-## Features
+A typical session:
 
-- **Authentication (JWT)** — register/login with bcrypt-hashed passwords; 7-day
-  HS256 tokens. Frontend has a combined login/register page, `UserContext`,
-  `ProtectedRoute` gating, and an axios interceptor that auto-logs-out on `401`.
-- **Resume upload & parsing** — PDF text extraction with pdfplumber, then
-  regex/keyword heuristics for skills, education, companies, and years of
-  experience, plus a fixed-rubric ATS score. List / get / delete stored resumes.
-- **Job search** — real Adzuna REST calls over httpx (India by default), cached in
-  Redis (1 hr TTL). Falls back to built-in mock jobs when Adzuna keys are missing
-  or a request fails.
-- **Resume ↔ job matching** — scikit-learn TF-IDF vectors + NumPy cosine
-  similarity (scaled 0–100), plus keyword-based matched-skills and skill-gap
-  analysis against a hardcoded tech-skill list.
-- **AI career advice (Gemini)** — improvement suggestions, a cover-letter draft,
-  and interview tips per resume/job pair, plus a 3-sentence resume summary.
-- **Mock interview (Gemini)** — generates tailored questions
-  (technical / behavioral / situational / hr) and evaluates answers (score,
-  strengths, improvements, a sample better answer, and a verdict). Stateless — not
-  persisted to the database.
-- **Saved-jobs board** — track applications across 5 statuses
-  (`saved`, `applied`, `interviewing`, `rejected`, `offered`): save, list (filter
-  by status), update status, delete.
-- **One-shot agent** — `POST /api/v1/agent/run` runs the whole LangGraph pipeline
-  from an uploaded PDF: parse → search → rank → advice.
-- **Dashboard** — application pipeline and resume overview.
+1. `POST /api/v1/resume/upload`: the PDF's magic bytes and size are checked, pdfplumber
+   extracts the text in a worker thread, keyword rules find skills, education,
+   experience and a summary section, and Gemini writes a short summary.
+2. `POST /api/v1/jobs/search` with `resume_id`: listings come from Adzuna (cached), and are
+   ranked against the resume in one TF-IDF space (below). Each result carries
+   `match_score`, `matched_skills` and `missing_skills`.
+3. `POST /api/v1/match/advice`: local skill matching plus Gemini suggestions, interview tips
+   and a cover-letter draft for one listing.
+4. `POST /api/v1/jobs/save` and `PATCH /api/v1/jobs/saved/{id}/status`: the application tracker.
+5. `POST /api/v1/interview/questions` and `/evaluate`: mock interview.
 
-## Quick Start
+Code layout:
 
-### 1. Clone and configure
+```
+backend/
+  main.py            app factory (uvicorn backend.main:create_app --factory)
+  config.py          settings, validated at startup
+  observability.py   JSON logs, request IDs, body-size limit
+  errors.py          error types and the single error response shape
+  rate_limit.py      fixed-window limits (Redis or in-memory)
+  repository.py      owner-scoped queries
+  routers/           HTTP layer
+  services/          skills, resume_parser, semantic_matcher, job_search, cache, llm, guidance
+  alembic/           migrations 001 (initial) and 002 (constraints, indexes, cleanup)
+  tests/             pytest suite (PostgreSQL)
+frontend/src/
+  api/               typed client, cold-start monitor
+  components/        UI primitives, job card, advice dialog, layout
+  pages/             landing, auth, dashboard, resumes, jobs, tracker, interview
+```
+
+## How ranking works
+
+For each search, one `TfidfVectorizer` is fitted on the corpus
+`[resume, job_1 … job_n]` (title + description), and the resume row is compared
+with every job row using `sklearn.metrics.pairwise.cosine_similarity`. The score
+shown is that cosine × 100.
+
+- All vectors share one vocabulary and one set of IDF weights, so the comparison
+  is meaningful. Nothing is persisted: a vector fitted for one search means nothing
+  in another.
+- A new vectorizer is created per request, so concurrent requests cannot interfere.
+- `sublinear_tf` dampens keyword stuffing; unigrams and bigrams keep phrases such
+  as "machine learning" and "spring boot".
+- It is lexical similarity. It does not know that "k8s" and "Kubernetes" are
+  related unless both appear. Skills are therefore also matched separately
+  against a curated list of about 60 skills with synonyms (`services/skills.py`),
+  which is what the "you have / missing" badges show.
+
+The previous implementation fitted a vectorizer per document and zero-padded the
+vectors to equal length, so index *i* meant a different word in each vector. The
+regression tests in `backend/tests/test_semantic_matcher.py` pin the corrected
+behaviour: a Python resume ranks a Python job first with a clear margin, and a job
+with no shared vocabulary scores 0 (the old code gave it 71.8).
+
+## Data model
+
+```mermaid
+erDiagram
+    users ||--o{ resumes : owns
+    users ||--o{ saved_jobs : owns
+    resumes |o--o{ saved_jobs : "ranked with (SET NULL on delete)"
+
+    users {
+        int id PK
+        string email UK "lower-cased"
+        string name
+        string hashed_password "bcrypt; NULL only for legacy rows"
+        timestamptz created_at
+    }
+    resumes {
+        int id PK
+        int user_id FK "ON DELETE CASCADE"
+        string filename
+        text raw_text
+        json parsed_data "skills, education, experience, summary"
+        float completeness_score "CHECK 0-100"
+        timestamptz uploaded_at
+    }
+    saved_jobs {
+        int id PK
+        int user_id FK "ON DELETE CASCADE"
+        int resume_id FK "nullable"
+        string job_external_id "UNIQUE with user_id"
+        string title
+        text description
+        float match_score "CHECK 0-100"
+        enum status "saved|applied|interviewing|offered|rejected"
+        text notes
+        timestamptz saved_at
+        timestamptz applied_at
+    }
+```
+
+Indexes: `(user_id, uploaded_at)` on resumes and `(user_id, saved_at)` on
+saved_jobs serve the list queries and cover the `user_id` foreign keys;
+`saved_jobs.resume_id` is indexed so deleting a resume does not scan the table;
+`UNIQUE(user_id, job_external_id)` prevents duplicate saves.
+
+Migrations are hand-written Alembic revisions. `002_constraints_indexes_cleanup`
+de-duplicates existing saved jobs before adding the unique constraint, fixes
+foreign keys (deleting a resume used to fail with a foreign-key error), drops the
+non-comparable `embedding_json` column and the never-used `job_searches` table, and
+renames `ats_score` to `completeness_score`.
+
+## Design decisions and trade-offs
+
+| Decision | Why | Cost |
+|---|---|---|
+| TF-IDF per request instead of embeddings | Explainable, no model download, a few ms per search, easy to test | Lexical only; synonyms are handled by the skill list, not the score |
+| Plain service functions for guidance, no agent framework | The flow is fixed (parse, search, rank, advise), so a framework added indirection without control-flow benefits. An earlier LangGraph pipeline that the UI never called was removed | No built-in tracing UI |
+| `degraded: true` instead of silent fallbacks | Users and logs can tell model output from built-in text. A failed evaluation returns no score rather than a made-up one | The UI has to handle two shapes of content |
+| Job provider is explicit (`JOB_PROVIDER=adzuna\|demo`) | Production never shows sample listings by accident; Adzuna failures return 503 | Without Adzuna keys, production needs `JOB_PROVIDER=demo`, which labels every result as sample data |
+| Redis optional, in-process TTL cache otherwise | One less paid service on a free deployment; Redis errors fall back per call instead of failing requests | Without Redis, cache and rate limits are per process and reset on restart |
+| Sync SQLAlchemy, async only where it matters | DB queries are short; LLM and Adzuna calls are long and run on the event loop with timeouts. DB work in async endpoints runs in the threadpool | Two concurrency styles in one codebase |
+| Fixed-window rate limits | Simple, one Redis round trip | Up to 2× the limit across a window boundary |
+| JWT in `localStorage`, 24 h expiry, no refresh token | Simple cross-origin setup (Vercel + Render) without cookies or CSRF handling | A token stolen through XSS is valid until expiry; there is no server-side revocation |
+| Migrations run in the container entrypoint | Render's free plan has no pre-deploy hook | Unsafe with several instances starting at once (set `RUN_MIGRATIONS=false` and run them as a release step) |
+| Settings default to production | A missing variable fails closed: weak `SECRET_KEY`, wildcard CORS or missing Adzuna keys stop startup | Local development needs `APP_ENV=development` |
+
+## Failure modes
+
+| Failure | Behaviour |
+|---|---|
+| API asleep (Render free plan) | The SPA polls `/health`, shows a banner with elapsed time, then sends the queued request; network errors and platform 502/503/504 are retried once; after 2 minutes it shows "not responding" with a retry button |
+| Gemini slow, rate-limited or down | Each attempt is limited to `LLM_TIMEOUT_SECONDS` (15 s); timeouts, 429, 5xx and invalid JSON are retried with jittered backoff up to `LLM_MAX_ATTEMPTS` (2); then `degraded: true` with rule-based content and a notice. 400/403 are not retried |
+| Gemini returns malformed or out-of-range JSON | Rejected by Pydantic and treated as a failure (retry, then degraded) |
+| `GEMINI_API_KEY` not set | Startup warning; guidance endpoints answer in degraded mode |
+| Adzuna down or erroring | Up to 2 attempts for 5xx/429/network errors; then `503 job_provider_unavailable`. No fake jobs |
+| Redis down | Logged; cache and rate limits fall back to process memory for that call; `/ready` reports it but stays ready |
+| PostgreSQL down | `/ready` returns 503; `/health` stays 200 (liveness) |
+| Concurrent duplicate save | The unique constraint rejects the second insert; the API returns `409 already_saved` |
+| Oversized or fake upload | 413 before parsing (body-size middleware and streaming read); non-PDF bytes 415; PDFs without a text layer 422 |
+| Unhandled exception | Logged with stack trace and request ID; client gets a generic 500 with the same request ID |
+
+All errors use one shape:
+
+```json
+{"error": {"code": "not_found", "message": "Resume not found.", "details": null}, "request_id": "3f2a…"}
+```
+
+## API
+
+Interactive docs: `/docs`. All routes except auth and health need `Authorization: Bearer <token>`.
+
+| Method | Path | Notes | Rate limit |
+|---|---|---|---|
+| GET | `/health` | Liveness | |
+| GET | `/ready` | Database check, cache backend | |
+| POST | `/api/v1/auth/register` | 201, returns token | 5 / 10 min per IP |
+| POST | `/api/v1/auth/login` | | 10 / min per IP |
+| GET | `/api/v1/auth/me` | | |
+| POST | `/api/v1/resume/upload` | PDF, max 5 MB, 10 pages | 10 / 10 min per user |
+| GET | `/api/v1/resume/list` | Newest first | |
+| GET, DELETE | `/api/v1/resume/{id}` | Owner only (404 otherwise) | |
+| POST | `/api/v1/jobs/search` | `{query, location, results, resume_id?}` | 30 / min per user |
+| POST | `/api/v1/jobs/save` | 201, 409 if already saved | |
+| GET | `/api/v1/jobs/saved?status=` | | |
+| PATCH | `/api/v1/jobs/saved/{id}/status` | `{status, notes?}` | |
+| DELETE | `/api/v1/jobs/saved/{id}` | | |
+| POST | `/api/v1/match/advice` | Score, skills, suggestions, cover letter | 20 / 10 min per user (shared LLM budget) |
+| POST | `/api/v1/interview/questions` | 1–10 questions | shared LLM budget |
+| POST | `/api/v1/interview/evaluate` | 0–10 score or `null` when degraded | shared LLM budget |
+
+Other users' resources always return 404, never 403, so IDs cannot be probed.
+
+## Running locally
+
+Requirements: Python 3.12, Node 22, Docker.
+
 ```bash
-git clone <your-repo>
-cd Capabl
-cp .env.example .env
-# Edit .env — at minimum set GEMINI_API_KEY for real AI output (see Configuration)
-```
+# 1. Database, Redis and the API (auto-reload) in Docker
+cp .env.example .env            # JOB_PROVIDER=demo works without any API keys
+docker compose up --build       # API on http://localhost:8000
 
-### 2. Start infrastructure (Postgres + Redis)
-```bash
-docker-compose up postgres redis -d
-```
-
-### 3. Run the backend
-```bash
-# Run from the PROJECT ROOT — the app imports `backend.*`, so it must not be run from inside backend/
-pip install -r backend/requirements.txt
-uvicorn backend.main:app --reload
-```
-API is now at http://localhost:8000 (docs at http://localhost:8000/docs).
-
-### 4. Run the frontend
-```bash
+# 2. Frontend
 cd frontend
-npm install
-npm run dev
+npm ci
+npm run dev                     # http://localhost:5173, proxies /api to :8000
 ```
 
-Open http://localhost:5173
+Without Docker for the API:
 
-> **Docker note:** `docker-compose.yml` defines **Postgres, Redis, and the backend**
-> — there is **no** frontend service. `docker-compose up --build` runs the API on
-> :8000; you still start the frontend with `npm run dev`.
+```bash
+python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r backend/requirements-dev.txt
+export APP_ENV=development DATABASE_URL=postgresql://postgres:postgres@localhost:5432/careerflow JOB_PROVIDER=demo
+alembic -c backend/alembic.ini upgrade head
+uvicorn backend.main:create_app --factory --reload
+```
+
+Dependencies are pinned. To change one, edit `backend/requirements.in` and run
+`uv pip compile backend/requirements.in --universal --python-version 3.12 -o backend/requirements.txt`
+(and the same for `requirements-dev.in`).
 
 ## Configuration
 
-Backend settings are read from `.env` (see `.env.example`). Env vars and defaults:
+Settings are read from the environment (and `.env`) and validated at startup.
 
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `GEMINI_API_KEY` | *(empty)* | **Required for real AI output** (advice, interview, summaries). Without it, those endpoints return canned fallback content instead of failing. |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model name. |
-| `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` | *(empty)* | Optional. Without them, job search serves realistic **mock** Indian job data. |
-| `SECRET_KEY` | `change-this-in-production` | Signs JWTs. **Must be overridden in production** — generate with `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`. The app refuses to boot when `DEBUG=false` and this is a placeholder. |
-| `DATABASE_URL` | `postgresql+psycopg://postgres:password@localhost:5432/careerdb` | Postgres URL (psycopg v3). A bare `postgres://` / `postgresql://` is auto-rewritten to `postgresql+psycopg://`. |
-| `REDIS_URL` | `redis://localhost:6379/0` | Job-search cache. If Redis is unreachable, caching no-ops (no crash). |
-| `DEBUG` | `True` | Debug flag. **Must be `false` in production** (enables the secret-key/CORS safety checks). |
-| `CORS_ORIGINS` | `["*"]` | Allowed origins. Accepts a JSON list (`["https://a.com","https://b.com"]`) or a comma-separated string (`https://a.com,https://b.com`). In production set this to the exact Vercel frontend origin — no `*`, no empty list. |
-| `VITE_API_URL` *(frontend)* | *(empty in dev)* | Production API base; used as `${VITE_API_URL}/api/v1`. In dev it's empty and the Vite proxy forwards `/api` → `:8000`. **In prod set this to the Railway backend URL, e.g. `https://career-platform.up.railway.app` (no trailing slash).** |
+| Variable | Default | Notes |
+|---|---|---|
+| `APP_ENV` | `production` | `development`, `test` or `production`. Production enforces the checks below |
+| `DATABASE_URL` | required | `postgres://` and `postgresql://` URLs are normalised to psycopg 3 |
+| `SECRET_KEY` | required in production | JWT signing key, 32+ random characters. In development a random key is generated per process |
+| `CORS_ORIGINS` | required in production | Comma-separated or JSON list of exact origins; `*` is rejected. Development defaults to `http://localhost:5173` |
+| `ACCESS_TOKEN_TTL_MINUTES` | `1440` | |
+| `JOB_PROVIDER` | `adzuna` | `adzuna` or `demo` (sample listings, labelled in API and UI) |
+| `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | none | Required when `JOB_PROVIDER=adzuna` in production |
+| `ADZUNA_COUNTRY` | `in` | Two-letter Adzuna country code |
+| `GEMINI_API_KEY` | none | Without it, guidance runs in degraded mode |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | |
+| `LLM_TIMEOUT_SECONDS` | `15` | Per attempt |
+| `LLM_MAX_ATTEMPTS` | `2` | Including the first try |
+| `REDIS_URL` | none | Enables the shared cache and rate-limit counters |
+| `CACHE_TTL_SECONDS` | `3600` | Job search cache |
+| `RATE_LIMIT_ENABLED` | `true` | |
+| `MAX_UPLOAD_BYTES` | `5242880` | |
+| `JOB_SEARCH_TIMEOUT_SECONDS` | `10` | Adzuna HTTP timeout |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | `5`, `5` | Keep small for Neon's free tier |
+| `BCRYPT_ROUNDS` | `12` | Tests use 4 |
+| `LOG_LEVEL`, `LOG_JSON` | `INFO`, `true` | JSON lines include `request_id` |
+| `RUN_MIGRATIONS` | `true` | Container entrypoint only |
+| `VITE_API_URL` (frontend build) | empty | API origin without trailing slash; empty in development (Vite proxy) |
 
-### API keys
+**Which cache runs in production:** the in-process cache, unless `REDIS_URL` is
+set on the Render service. The same applies to rate-limit counters.
 
-| Service | Required | Free tier | Link |
-|---------|----------|-----------|------|
-| Gemini | For real AI output | Yes (generous) | https://aistudio.google.com/app/apikey |
-| Adzuna | No (mock fallback) | Yes (500 calls/day) | https://developer.adzuna.com/ |
-
-## API Endpoints
-
-All under prefix `/api/v1`. Routes marked 🔒 require a JWT (`Authorization: Bearer <token>`).
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| POST | `/auth/register` | Create account, returns JWT + user |
-| POST | `/auth/login` | Authenticate, returns JWT + user |
-| GET | `/auth/me` 🔒 | Current authenticated user |
-| POST | `/users/` 🔒 | Idempotent, passwordless user create (returns existing on duplicate email) — auth required |
-| GET | `/users/me` 🔒 | Self — returns the authenticated user's profile |
-| POST | `/resume/upload` 🔒 | Upload & parse a PDF, compute ATS score (owner derived from JWT) |
-| GET | `/resume/list` 🔒 | List the caller's resumes |
-| GET | `/resume/{resume_id}` 🔒 | Get one of the caller's resumes (404 if not owner) |
-| DELETE | `/resume/{resume_id}` 🔒 | Delete one of the caller's resumes (404 if not owner) |
-| POST | `/jobs/search` | Adzuna search (optional semantic rank via `?resume_id`) |
-| POST | `/jobs/save` 🔒 | Save a job to the caller's board |
-| GET | `/jobs/saved` 🔒 | List the caller's saved jobs (optional `?status`) |
-| PATCH | `/jobs/saved/{job_id}/status` 🔒 | Update application status (404 if not owner) |
-| DELETE | `/jobs/saved/{job_id}` 🔒 | Remove a saved job (404 if not owner) |
-| POST | `/match/score` 🔒 | Score the caller's resume against job descriptions (cosine + skill gaps) |
-| POST | `/match/advice` 🔒 | Full Gemini advice (skill gaps, cover letter, interview tips) |
-| POST | `/interview/questions` 🔒 | Generate interview questions by type |
-| POST | `/interview/evaluate` 🔒 | Evaluate a mock-interview answer |
-| POST | `/agent/run` 🔒 | One-shot LangGraph pipeline from an uploaded PDF |
-| GET | `/` , `/health` | Liveness checks (inline in `main.py`, no prefix) |
-
-## Data Model
-
-Four tables (SQLAlchemy ORM, `backend/models/models.py`):
-
-- **users** — `id`, `email` (unique), `name`, `hashed_password` (nullable — allows
-  passwordless rows from `POST /users/`), `created_at`.
-- **resumes** — `user_id`, `filename`, `raw_text`, `parsed_data` (JSON),
-  `embedding_json` (JSON TF-IDF vector), `ats_score`, `uploaded_at`.
-- **saved_jobs** — denormalized job data + `match_score`, `status`
-  (`JobStatus` enum: `saved` / `applied` / `interviewing` / `rejected` /
-  `offered`), `notes`, `applied_at`.
-- **job_searches** — search-history log (`query`, `location`, `results_count`).
-
-> There is **no** `interviews` table — the mock-interview feature is stateless
-> (LLM-only) and its results are not stored.
-
-## Project Structure
-
-```
-Capabl/
-├── backend/
-│   ├── main.py                 # FastAPI app, CORS, router wiring, / and /health
-│   ├── config.py               # Settings (pydantic-settings)
-│   ├── database.py             # SQLAlchemy engine (psycopg v3; normalizes DATABASE_URL)
-│   ├── dependencies.py         # get_db, get_current_user (JWT)
-│   ├── models/models.py        # ORM: users, resumes, saved_jobs, job_searches
-│   ├── schemas/schemas.py      # Pydantic request/response schemas
-    │   ├── routers/
-    │   │   ├── auth.py             # register, login, me
-    │   │   ├── users.py            # create, me
-    │   │   ├── resume.py           # upload, list, get, delete
-│   │   ├── jobs.py             # search, save, saved, status, delete
-│   │   ├── match.py            # score, advice
-│   │   ├── interview.py        # questions, evaluate
-│   │   └── agent.py            # run (LangGraph pipeline)
-│   ├── services/
-│   │   ├── auth_service.py     # bcrypt hashing + JWT create/verify
-│   │   ├── resume_parser.py    # pdfplumber + regex/keyword heuristics + ATS score
-│   │   ├── semantic_matcher.py # scikit-learn TF-IDF + NumPy cosine similarity
-│   │   ├── job_search.py       # Adzuna (httpx) + Redis cache + mock fallback
-│   │   ├── llm_service.py      # Gemini: advice, resume summary
-│   │   ├── interview_service.py# Gemini: questions, answer evaluation
-│   │   └── career_agent.py     # LangGraph StateGraph
-    │   ├── alembic/versions/001_initial.py   # single-head migration (all 4 tables)
-    │   └── tests/                  # 56 tests across 8 files + conftest.py
-└── frontend/
-    └── src/
-        ├── App.jsx             # routes + ProtectedRoute
-        ├── context/UserContext.jsx
-        ├── api/client.js       # axios client, JWT interceptor, 401 auto-logout
-        ├── pages/              # Dashboard, JobSearch, ResumeAnalysis, SavedJobs, MockInterview, LoginPage
-        └── components/         # Navbar, JobCard, MatchScoreBar, ResumeUpload, CareerAdviceModal
-```
-
-## Running Tests
+## Testing and CI
 
 ```bash
-# From the project root
-pytest backend/tests/ -v
-```
-
-56 tests across 8 files: unit tests for the resume parser and TF-IDF matcher, a
-mocked-service test of the LangGraph agent, and FastAPI `TestClient` tests for the
-auth, users, resume-match, jobs, and interview endpoints. Tests run on SQLite and
-create tables via `Base.metadata.create_all` (not Alembic); `conftest.py` overrides
-`get_current_user`, so endpoint tests run as a fixed test user. The jobs test
-suite includes `test_save_job_other_user_isolated`, which inserts a `SavedJob`
-owned by another user and asserts the caller cannot list, mutate, or delete it.
-
-## Database Migrations (Alembic)
-
-```bash
+# Backend: needs a disposable PostgreSQL database (its public schema is dropped).
+docker run -d -p 55432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=careerflow_test postgres:16-alpine
 cd backend
-alembic upgrade head          # apply migrations (creates all tables)
-alembic revision --autogenerate -m "describe change"
-alembic downgrade -1
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:55432/careerflow_test \
+TEST_REDIS_URL=redis://localhost:6379/0 \
+python -m pytest --cov            # Redis tests are skipped if TEST_REDIS_URL is unset
+ruff check . && ruff format --check . && mypy .
+
+# Frontend
+cd frontend && npm run lint && npm run typecheck && npm test && npm run build
 ```
 
-There is one migration head, `001_initial`, which creates all four tables, the
-`jobstatus` enum, and indexes.
+What the backend suite covers (117 tests; 97% line coverage of `backend/`, measured
+locally with PostgreSQL 16 and Redis 7):
+
+- The schema comes from `alembic upgrade head`, not `create_all`. One test compares
+  the models with the migrated database (no drift); another applies 002 to legacy
+  rows (duplicates, NULL ids) and runs a full downgrade/upgrade.
+- No test overrides authentication. Negative cases: missing, malformed, expired and
+  forged tokens, a deleted user, a legacy password-less account; user B gets 404 for
+  every one of user A's resumes and saved jobs.
+- Ranking quality (see above), upload validation (magic bytes, size cap, corrupt
+  and text-less PDFs, filename sanitising), duplicate saves, LLM success / failure /
+  invalid output, retry and timeout policy (including that a slow model call does not
+  block the event loop), Adzuna normalisation and retries, cache keys and Redis
+  fallback, rate limits, readiness, CORS, error shape.
+
+The frontend has 12 Vitest tests (cold-start monitor, error mapping, job card and
+degraded advice rendering).
+
+CI (`.github/workflows/ci.yml`) runs on every pull request:
+
+1. **Backend:** ruff, mypy `--strict`, Alembic upgrade → downgrade → upgrade on a
+   PostgreSQL service container, then pytest against PostgreSQL and Redis with
+   coverage (fails below 90%; the measured value is written to the job summary).
+2. **Frontend:** `npm ci`, ESLint (including jsx-a11y), `tsc`, Vitest, production build.
+3. **Docker:** builds the image, starts it with production settings against
+   PostgreSQL, checks `/health`, `/ready`, a real sign-up (proves migrations ran) and
+   a 401, and checks that the app refuses to start without `SECRET_KEY`/`CORS_ORIGINS`.
 
 ## Deployment
 
-**Backend → Render** (`render.yaml`): Dockerfile build (`backend/Dockerfile`,
-`python:3.11-slim`), Alembic migrations before startup, Uvicorn on `$PORT`, and
-health check `/health`. The database is hosted on Neon PostgreSQL. Redis is
-optional.
+See [docs/deployment.md](docs/deployment.md). In short: the API is the Docker
+image in `backend/Dockerfile` on Render (`render.yaml`), the database is Neon
+PostgreSQL, and the frontend is the `frontend/` directory on Vercel with
+`VITE_API_URL` set to the Render URL.
 
-**Frontend → Vercel** (`vercel.json`): set root to `frontend/`, build
-`npm run build`, output `dist`. The frontend talks to the Render backend
-**directly** via axios using `VITE_API_URL` — there is no proxy in
-production, so the Vercel deployment is a pure static SPA.
+## Known limitations
 
-### Required production env vars
+- Ranking is lexical TF-IDF; it does not understand meaning, seniority or location.
+- Skill detection uses a fixed list of about 60 skills.
+- The "section completeness" score only checks which resume sections were found.
+  It is not an applicant-tracking-system score.
+- Scanned (image-only) PDFs are rejected; there is no OCR. Multi-column layouts may
+  extract in a scrambled order.
+- No refresh tokens or token revocation; no e-mail verification or password reset.
+- Without `REDIS_URL`, cache and rate limits are per process and reset on restart.
+- List endpoints are not paginated (per-user lists are small).
+- Job search uses Adzuna's India endpoint by default (`ADZUNA_COUNTRY`).
+- The free Render plan sleeps when idle, so the first request can take up to a minute.
 
-**Render service:**
-
-| Var | Value |
-|-----|-------|
-| `DATABASE_URL` | Neon pooled connection string (bare `postgresql://` is auto-rewritten to `postgresql+psycopg://`). |
-| `REDIS_URL` | Optional Upstash Redis protocol URL; omit it for the initial deployment. |
-| `SECRET_KEY` | `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` — **must not** be a placeholder. |
-| `GEMINI_API_KEY` | Required for real AI output (advice, interview, summaries). |
-| `GEMINI_MODEL` | `gemini-2.5-flash` (default). |
-| `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | Optional — without them, job search serves realistic mock Indian data. |
-| `CORS_ORIGINS` | Exact Vercel frontend origin, e.g. `https://career-platform.vercel.app` (no `*`, no trailing slash). |
-| `DEBUG` | `false` |
-
-The container applies Alembic migrations before each backend startup. The
-app's lifespan (`backend/main.py`) does not call `Base.metadata.create_all`.
-
-**Vercel project:**
-
-| Setting | Value |
-|---------|-------|
-| Root Directory | `frontend` |
-| `VITE_API_URL` | The Render service URL, e.g. `https://career-flow-api.onrender.com` (no trailing slash — axios appends `/api/v1`). |
-
-See [deploy.md](deploy.md) for the complete Render + Neon + Vercel checklist.
-
-## Known Issues & Security
-
-The BLOCKER and HIGH/MEDIUM security items (IDOR, default `SECRET_KEY`, CORS,
-unauthenticated user enumeration, stale-token UI) have all been resolved. The
-API is safe to expose publicly **as long as the production env vars satisfy the
-deployment checklist above** (`DEBUG=false`, a freshly generated `SECRET_KEY`,
-`CORS_ORIGINS` set to the exact Vercel origin, and a managed Postgres).
-
-- **Security (resolved):** all routes are now `Depends(get_current_user)` and
-  derive the owner from the JWT; resource-id routes return `404` (not `403`) on
-  ownership mismatch to avoid leaking existence. `backend/config.py::Settings.
-  assert_production_safe()` refuses to boot with a placeholder `SECRET_KEY` or
-  wildcard/empty CORS when `DEBUG=False`. Frontend now validates the stored
-  token on app boot. See [`SECURITY_NOTES.md`](SECURITY_NOTES.md) for the
-  per-item before/after.
-- **Cosmetic only:** the `password` field in `backend/schemas/schemas.py` has
-  no `max_length`, so a password over 72 bytes is silently truncated to 72
-  rather than rejected (bcrypt limit). Add `max_length=72` if desired.
-- **Matching caveat:** `/match/score` fits the resume and job together (shared
-  vocabulary → meaningful score), but job-ranking fits each job's TF-IDF vector
-  independently, so those ranking scores compare mismatched vocabularies — treat
-  them as rough signals, not calibrated similarities.
-- **Maintenance:** `google-generativeai` is deprecated (SDK sunset by Google); plan
-  a migration to the `google-genai` SDK. `langchain-core` is declared but the full
-  `langchain` package is not.
+The slides in `docs/presentation/` describe the first version of the project and
+are kept for reference only.
