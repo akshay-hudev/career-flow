@@ -12,6 +12,7 @@ ever shown back to the same user.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from backend.schemas.guidance import (
@@ -39,8 +40,14 @@ _DATA_RULES = (
 )
 
 
+_CLOSING_TAG = re.compile(r"<\s*/\s*data", re.IGNORECASE)
+
+
 def _fence(label: str, text: str, limit: int) -> str:
-    return f'<data name="{label}">\n{text[:limit]}\n</data>'
+    # Escape closing tags so the text cannot end its own fence early and have
+    # whatever follows read as instructions.
+    body = _CLOSING_TAG.sub("&lt;/data", text[:limit])
+    return f'<data name="{label}">\n{body}\n</data>'
 
 
 # --- resume summary ---------------------------------------------------------------
